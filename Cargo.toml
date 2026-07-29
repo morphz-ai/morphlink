@@ -1,0 +1,23 @@
+[package]
+name = "morphlink"
+version = "0.1.0"
+edition = "2021"
+description = "MorphLink - 微信到 Morphz 的消息桥接"
+
+[[bin]]
+name = "morphlink"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+wechatbot = "0.4"
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+qrcode = "0.14"
