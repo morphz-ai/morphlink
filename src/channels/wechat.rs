@@ -1,6 +1,7 @@
 //! WeChat channel adapter. Everything in this file is WeChat-specific:
-//! QR login, account discovery in `~/.wechatbot/`, bot event wiring, text/media
-//! sending, and the typing-indicator controller.
+//! QR login, account discovery under `~/.morphlink/wechat/` (legacy
+//! `~/.wechatbot/` is copied forward on first use), bot event wiring,
+//! text/media sending, and the typing-indicator controller.
 //!
 //! The Morphz-facing delivery contract stays in `crate::morphz_bridge`.
 
@@ -17,19 +18,38 @@ use wechatbot::{BotOptions, IncomingMessage, SendContent, WeChatBot};
 
 use crate::morphz_bridge::{self, BridgeDelivery, MessageAttachment, MorphzBridge};
 
-/// Login a new WeChat account by scanning a QR code in the terminal.
+/// Login a WeChat account by scanning a QR code in the terminal.
+///
+/// A second scan of the same WeChat `user_id` replaces the previous credential
+/// file. Leaving both copies around starts two bots that kick each other and
+/// reprint a QR forever.
 pub async fn login() -> Result<()> {
-    let cred_path = new_account_cred_path();
+    let cred_path = crate::paths::new_wechat_cred_path();
     info!("login new account -> {}", cred_path.display());
 
     let mut opts = terminal_qr_options();
     opts.cred_path = Some(cred_path.to_string_lossy().to_string());
     let bot = WeChatBot::new(opts);
 
-    println!("Login new WeChat account (scan QR in terminal)...");
+    println!("Login WeChat account (scan QR in terminal)...");
     let creds = bot.login(true).await?;
+    let cred_path = crate::paths::promote_wechat_creds_for_user(&cred_path, &creds.user_id);
+    let replaced = crate::paths::replace_wechat_creds_for_user(&cred_path, &creds.user_id);
     println!("\n✅ Logged in as: {}", creds.user_id);
     println!("   Credentials: {}", cred_path.display());
+    if !replaced.is_empty() {
+        info!(
+            "replaced {} previous credential file(s) for {}",
+            replaced.len(),
+            creds.user_id
+        );
+        println!("   Replaced previous login for the same WeChat account:");
+        for path in replaced {
+            if let Some(name) = path.file_name() {
+                println!("     - {}", name.to_string_lossy());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -81,7 +101,7 @@ pub async fn run_account(
     .await;
 
     let bot = Arc::new(bot);
-    let bridge = MorphzBridge::new(&url, &token, timeout, &wechat_account_id);
+    let bridge = MorphzBridge::new(&url, &token, timeout, &wechat_account_id, "wechat");
     let typing_ctrl = TypingController::new(bot.clone());
 
     // One authoritative event consumer owns every Morphz Session cursor for this
@@ -355,48 +375,15 @@ fn safe_split_text(text: &str, max_bytes: usize) -> Vec<String> {
     chunks
 }
 
-/// Generate a unique credential path for a new account.
-fn new_account_cred_path() -> PathBuf {
-    let dir = dirs::home_dir()
-        .map(|h| h.join(".wechatbot"))
-        .unwrap_or_else(|| PathBuf::from(".wechatbot"));
-    std::fs::create_dir_all(&dir).ok();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    dir.join(format!("credentials_{}.json", ts))
-}
-
-/// List all account credential files in ~/.wechatbot/
+/// List MorphLink WeChat credential files under `~/.morphlink/wechat/`.
+/// Leftover `~/.wechatbot/` files are copied forward once, then ignored.
 pub fn list_accounts() -> Vec<PathBuf> {
-    let dir = dirs::home_dir()
-        .map(|h| h.join(".wechatbot"))
-        .unwrap_or_else(|| PathBuf::from(".wechatbot"));
-    let mut accounts: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().map(|e| e == "json").unwrap_or(false) {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("credentials") {
-                        accounts.push(path);
-                    }
-                }
-            }
-        }
-    }
-    accounts.sort();
-    accounts
+    crate::paths::list_wechat_accounts()
 }
 
 /// Read user_id from a credential file (best-effort).
 pub async fn read_user_id(path: &PathBuf) -> Option<String> {
-    let data = tokio::fs::read_to_string(path).await.ok()?;
-    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
-    v.get("user_id")
-        .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
+    crate::paths::peek_user_id(path)
 }
 
 /// Active typing heartbeats per user to maintain the WeChat "typing..." indicator

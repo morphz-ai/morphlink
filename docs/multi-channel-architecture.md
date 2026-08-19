@@ -36,7 +36,7 @@ MorphLink 当前是微信（wechatbot）到 Morphz 的单通道消息桥。随�
 1. **登录流程**：`terminal_qr_options()` 终端二维码登录——Discord/Telegram 用 Bot Token，Slack 用 OAuth，飞书用 app_id + app_secret，完全不同；
 2. **上行监听**：`bot.on_message(...)` 回调——企微是回调/Webhook，Slack 是 Events API / Socket Mode，Telegram 是 long-polling / webhook；
 3. **下行发送**：`bot.send()` 与媒体发送——各平台消息格式与能力各异；
-4. **TypingController**：4 秒 typing 心跳是微信协议特性——Telegram 有 chat action，Slack 没有 typing，企微 aibot 不支持；
+4. **TypingController**：4 秒 typing 心跳是微信协议特性——Telegram 有 chat action，Slack 没有 typing，企微 aibot **没有** typing / 正在输入命令。企微的对应物是 inbound `reply_stream`（`aibot_respond_msg` + `msgtype=stream`）：同一 `stream.id` 先出思考气泡，终态 `finish=true` 收口；无 live callback 则降级 `send_message`；
 5. **账号发现**：`list_accounts()` 扫描 `~/.wechatbot/credentials*.json`——纯微信约定。
 
 ### 2.3 结论
@@ -112,13 +112,18 @@ Session 标题沿用 `WeChat: xxx` 模式泛化为 `<Channel>: <user>`。
 
 ### 3.4 状态隔离布局
 
-Session 状态文件按 `(channel_kind, account_id)` 两级隔离：
+凭证与 Session 状态统一落在 `~/.morphlink/`：
 
 ```
+~/.morphlink/wechat/credentials_{user_id}.json
+~/.morphlink/wecom/credentials_{bot_id}.json
+~/.morphlink/telegram/credentials_{bot_id}.json
 ~/.morphlink/sessions/<channel>/<account_id>.json
 ```
 
-这是对现有"多账号隔离"设计（修复多账号共享 `morphlink_sessions.json` 导致重复投递的那次回归）的直接泛化。
+微信历史路径 `~/.wechatbot/` 只做一次 copy-forward：复制进 `~/.morphlink/wechat/` 后就不再从旧目录列表或起 bot（不删原文件）。同一微信号再次扫码会把时间戳暂存文件提升为 `credentials_{user_id}.json` 并覆盖同号旧文件（启动列表也会把同号重复文件收成最新一份），避免两份 session 互相踢下线反复弹码。企业微信按 `bot_id` 各写一份：十个企业可以各扫一次；同一 bot 再扫会覆盖该槽，并收掉旧的单文件 `credentials.json`。官方 CLI 的 `~/.config/wecom/` 由 wecom-cli 自己管理，MorphLink 只读取、不改写，也不当做登录或启动的默认源。`morphlink login --channel wecom` 默认直接请求 `work.weixin.qq.com/ai/qc/*` 出码（协议与 wecom-cli 相同），终端二维码渲染与微信登录一致。若本机检测到 wecom-cli 已授权且 MorphLink 还没有任何企微文件，只提示一次；用户明确回 `y` 才导入，默认仍出码。
+
+Session 状态文件按 `(channel_kind, account_id)` 两级隔离。这是对现有"多账号隔离"设计（修复多账号共享 `morphlink_sessions.json` 导致重复投递的那次回归）的直接泛化。
 
 ### 3.5 进程模型
 
@@ -135,6 +140,7 @@ Session 状态文件按 `(channel_kind, account_id)` 两级隔离：
 | 能力 | 微信 | 企微 aibot | Telegram | Slack | Discord |
 | --- | --- | --- | --- | --- | --- |
 | typing 提示 | ✅（4s 心跳） | ❌ | ✅ chat action | ❌ | ✅ |
+| stream-thinking | ❌ | ✅（inbound `reply_stream`；无回调降级 `send_message`） | — | — | — |
 | 主动发起私信 | ✅ | 仅最近活跃会话/授权人 | ✅ | 需先开 DM channel | 需先开 DM channel |
 | 富文本 | 弱 | Markdown | Markdown/HTML | mrkdwn / blocks | Markdown / embeds |
 | 群聊/thread | 群聊 | 群聊 | 群组/topic | channel/thread | channel/thread |
@@ -154,15 +160,17 @@ Session 状态文件按 `(channel_kind, account_id)` 两级隔离：
 3. 跑通现有全部测试（并发提交、多账号隔离、typing 生命周期）；
 4. 行为与现状完全等价才算完成。
 
-### 第二步：WeCom 作为首个 in-process SDK 通道
+### 第二步：WeCom —— 新架构下接入的第一个新通道（SDK 深度集成）
+
+> 注：微信是历史首个通道（wechatbot 同样是 in-process crate），但它先于抽象存在；WeCom 是第一个按新 Channel trait 从零接入、真正检验抽象泛化能力的新平台。
 
 1. 以 crate 依赖方式集成 `wecom` / `wecom-transport`（替代当前 CLI 子进程调用）；
 2. 下行发送：直接走 SDK 的 message aibot；
 3. **待摸底**：企微上行收消息需要官方回调服务或轮询能力，aibot 目前只验证了下行发送——这块确认后再实现 `run_ingress`。
 
-### 第三步：Telegram
+### 第三步：Telegram（多 Bot 并发支持已落地并通过测试）
 
-长轮询最简单、文档最好、无合规风险，作为第二个通道验证抽象泛化能力。
+`channels/telegram.rs`：Bot API 长轮询 `getUpdates` + `sendMessage`，无需引入额外三方 crate。凭证支持 `TELEGRAM_BOT_TOKEN` 环境变量或 `~/.morphlink/telegram/credentials_{bot_id}.json`（兼容旧单文件 `credentials.json`）。Principal：`{user_id}@im.telegram`（私聊） / `{chat_id}@im.telegram.group`（群聊）。支持多 Bot 并发拉起、独立 `offset_{bot_id}.json` 与多账号管理/注销。CLI：`morphlink login --channel telegram`、`morphlink accounts`、`morphlink logout --channel telegram`。
 
 ### 后续
 

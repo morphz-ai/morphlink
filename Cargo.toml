@@ -2,7 +2,7 @@
 name = "morphlink"
 version = "0.1.0"
 edition = "2021"
-description = "MorphLink - 微信到 Morphz 的消息桥接"
+description = "MorphLink - multi-channel bridge from messaging apps to Morphz"
 
 [[bin]]
 name = "morphlink"
@@ -22,3 +22,5 @@ uuid = { version = "1", features = ["v4"] }
 dirs = "6"
 qrcode = "0.14"
 base64 = "0.22"
+aes-gcm = "0.10"
+wecom-aibot-rust-sdk = { path = "vendor/wecom-aibot-rust-sdk" }

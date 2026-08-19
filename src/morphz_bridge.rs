@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 /// Morphz API 桥接器（trusted_gateway 模式）。
 ///
-/// 每个微信机器人账号拥有独立的 Session 状态文件；账号内的每个微信用户映射为
+/// 每个通道账号拥有独立的 Session 状态文件；账号内的每个平台用户映射为
 /// 独立的 Morphz Principal/Session。消息提交与事件消费彼此解耦：submit_message()
 /// 只提交，poll_deliveries() 是该账号唯一推进 Session cursor 的入口。
 #[derive(Clone)]
@@ -16,6 +16,7 @@ pub struct MorphzBridge {
     client: reqwest::Client,
     base_url: String,
     token: String,
+    channel: String,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     sessions_file: PathBuf,
 }
@@ -121,21 +122,8 @@ fn extract_attachments(text: &str) -> (String, Vec<String>) {
     (cleaned.trim().to_string(), paths)
 }
 
-fn account_state_file(account_id: &str) -> PathBuf {
-    let safe_account_id: String = account_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let file_name = format!("morphlink_sessions_{}.json", safe_account_id);
-    dirs::home_dir()
-        .map(|h| h.join(".wechatbot").join(&file_name))
-        .unwrap_or_else(|| PathBuf::from(file_name))
+fn account_state_file(channel: &str, account_id: &str) -> PathBuf {
+    crate::paths::account_state_file(channel, account_id)
 }
 
 impl MorphzBridge {
@@ -143,19 +131,20 @@ impl MorphzBridge {
         base_url: &str,
         token: &str,
         _reply_timeout_secs: u64,
-        wechat_account_id: &str,
+        account_id: &str,
+        channel: &str,
     ) -> Self {
         // Do not import the legacy unscoped morphlink_sessions.json here. Its entries do not record
         // which bot account owns them, so assigning them to any account could redeliver events.
-        let sessions_file = account_state_file(wechat_account_id);
+        let sessions_file = account_state_file(channel, account_id);
 
         let mut sessions = HashMap::new();
         if let Ok(data) = std::fs::read_to_string(&sessions_file) {
             if let Ok(map) = serde_json::from_str::<HashMap<String, SessionEntry>>(&data) {
                 for (uid, entry) in &map {
                     info!(
-                        "restored session mapping for account {}: {} -> {} (cursor={})",
-                        wechat_account_id, uid, entry.session_id, entry.cursor
+                        "restored session mapping for channel {} account {}: {} -> {} (cursor={})",
+                        channel, account_id, uid, entry.session_id, entry.cursor
                     );
                 }
                 sessions = map;
@@ -169,6 +158,7 @@ impl MorphzBridge {
                 .unwrap_or_default(),
             base_url: base_url.trim_end_matches('/').to_string(),
             token: token.to_string(),
+            channel: channel.to_string(),
             sessions: Arc::new(Mutex::new(sessions)),
             sessions_file,
         }
@@ -176,6 +166,14 @@ impl MorphzBridge {
 
     fn auth_bearer(&self) -> String {
         format!("Bearer {}", self.token)
+    }
+
+    fn channel_label(&self) -> &str {
+        match self.channel.as_str() {
+            "wechat" => "WeChat",
+            "wecom" => "WeCom",
+            other => other,
+        }
     }
 
     async fn save_sessions(&self) {
@@ -200,7 +198,7 @@ impl MorphzBridge {
     /// Force-create a new Session and reset its event cursor.
     async fn create_session(&self, user_id: &str) -> Result<String> {
         let req = CreateSessionRequest {
-            title: format!("WeChat: {}", user_id),
+            title: format!("{}: {}", self.channel_label(), user_id),
         };
 
         info!(
@@ -420,10 +418,29 @@ mod tests {
 
     #[test]
     fn isolates_session_state_by_wechat_account() {
-        let first = account_state_file("wxid/account-a");
-        let second = account_state_file("wxid/account-b");
+        let first = account_state_file("wechat", "wxid/account-a");
+        let second = account_state_file("wechat", "wxid/account-b");
         assert_ne!(first, second);
-        assert!(first.ends_with("morphlink_sessions_wxid_account-a.json"));
-        assert!(second.ends_with("morphlink_sessions_wxid_account-b.json"));
+        let first = first.to_string_lossy().replace('\\', "/");
+        let second = second.to_string_lossy().replace('\\', "/");
+        assert!(
+            first.ends_with("sessions/wechat/wxid_account-a.json"),
+            "{first}"
+        );
+        assert!(
+            second.ends_with("sessions/wechat/wxid_account-b.json"),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn isolates_session_state_by_channel() {
+        let wechat = account_state_file("wechat", "bot-a");
+        let wecom = account_state_file("wecom", "bot-a");
+        assert_ne!(wechat, wecom);
+        let wechat = wechat.to_string_lossy().replace('\\', "/");
+        let wecom = wecom.to_string_lossy().replace('\\', "/");
+        assert!(wechat.ends_with("sessions/wechat/bot-a.json"), "{wechat}");
+        assert!(wecom.ends_with("sessions/wecom/bot-a.json"), "{wecom}");
     }
 }
