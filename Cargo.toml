@@ -23,6 +23,9 @@ dirs = "6"
 qrcode = "0.14"
 base64 = "0.22"
 aes-gcm = "0.10"
+rand = "0.9"
+md-5 = "0.10"
+hex = "0.4"
 wecom-aibot-rust-sdk = { path = "vendor/wecom-aibot-rust-sdk" }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = "0.3"

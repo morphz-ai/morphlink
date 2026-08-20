@@ -369,12 +369,7 @@ async fn deliver_to_wechat(
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
-                        let content = SendContent::File {
-                            data,
-                            file_name: file_name.clone(),
-                            caption: None,
-                        };
-                        match bot.send_media(&user_id, content).await {
+                        match send_media(bot, tokens, sender, &user_id, &data, &file_name).await {
                             Ok(_) => println!(
                                 "[wechat-media-delivered] account={} user={} file={}",
                                 wechat_account_id, user_id, file_name
@@ -548,6 +543,94 @@ impl DirectSender {
             .await?;
         Ok(())
     }
+
+    /// Upload a file to the WeChat CDN and send it with the mirrored
+    /// `context_token`, replicating the SDK's private `send_content` file
+    /// path from public building blocks. Media type and item shape follow
+    /// the same extension categorization as the SDK so images and videos
+    /// keep rendering natively.
+    async fn send_media(
+        &self,
+        user_id: &str,
+        context_token: &str,
+        data: &[u8],
+        file_name: &str,
+    ) -> Result<()> {
+        use md5::Digest as _;
+        use rand::RngCore as _;
+        use serde_json::json;
+        use wechatbot::crypto;
+        use wechatbot::protocol::{
+            build_cdn_upload_url, build_media_message, GetUploadUrlParams, CDN_BASE_URL,
+        };
+
+        let (media_type, item_key, size_key) = match categorize_by_extension(file_name) {
+            "image" => (1, "image_item", "mid_size"),
+            "video" => (2, "video_item", "video_size"),
+            _ => (3, "file_item", "len"),
+        };
+
+        let aes_key = crypto::generate_aes_key();
+        let ciphertext = crypto::encrypt_aes_ecb(data, &aes_key);
+        let mut filekey_buf = [0u8; 16];
+        rand::rng().fill_bytes(&mut filekey_buf);
+        let filekey = hex::encode(filekey_buf);
+        let params = GetUploadUrlParams {
+            filekey: filekey.clone(),
+            media_type,
+            to_user_id: user_id.to_string(),
+            rawsize: data.len(),
+            rawfilemd5: hex::encode(md5::Md5::digest(data)),
+            filesize: ciphertext.len(),
+            no_need_thumb: true,
+            aeskey: crypto::encode_aes_key_hex(&aes_key),
+        };
+        let upload_resp = self
+            .client
+            .get_upload_url(&self.base_url, &self.token, &params)
+            .await?;
+        let upload_param = upload_resp
+            .upload_param
+            .ok_or_else(|| anyhow::anyhow!("getuploadurl did not return upload_param"))?;
+        let upload_url = build_cdn_upload_url(CDN_BASE_URL, &upload_param, &filekey);
+        let encrypt_query_param = self.client.upload_to_cdn(&upload_url, &ciphertext).await?;
+        let media = json!({
+            "encrypt_query_param": encrypt_query_param,
+            "aes_key": crypto::encode_aes_key_base64(&aes_key),
+            "encrypt_type": 1,
+        });
+        let size_value = if media_type == 3 {
+            data.len().to_string()
+        } else {
+            ciphertext.len().to_string()
+        };
+        let mut item = json!({"media": media, size_key: size_value});
+        if media_type == 3 {
+            item["file_name"] = json!(file_name);
+        }
+        let items = vec![
+            json!({"type": if media_type == 1 { 2 } else if media_type == 2 { 5 } else { 4 }, item_key: item}),
+        ];
+        let msg = build_media_message(user_id, context_token, items);
+        self.client
+            .send_message(&self.base_url, &self.token, &msg)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Same mapping as the SDK's private `categorize_by_extension`.
+fn categorize_by_extension(filename: &str) -> &'static str {
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "image",
+        "mp4" | "mov" | "webm" | "mkv" | "avi" => "video",
+        _ => "file",
+    }
 }
 
 /// Send text to a user, falling back to the mirrored `context_token` when the
@@ -574,6 +657,52 @@ async fn send_text(
         Err(fallback) => {
             warn!(
                 "mirrored context_token send failed for {}: {}",
+                user_id, fallback
+            );
+            Err(error.into())
+        }
+    }
+}
+
+/// Send a file to a user, falling back to a direct CDN upload with the
+/// mirrored `context_token` when the SDK's in-memory cache cannot serve the
+/// send (typically right after a restart).
+async fn send_media(
+    bot: &WeChatBot,
+    tokens: &ContextTokenStore,
+    sender: &DirectSender,
+    user_id: &str,
+    data: &[u8],
+    file_name: &str,
+) -> Result<()> {
+    let error = match bot
+        .send_media(
+            user_id,
+            SendContent::File {
+                data: data.to_vec(),
+                file_name: file_name.to_string(),
+                caption: None,
+            },
+        )
+        .await
+    {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let Some(context_token) = tokens.get(user_id).await else {
+        return Err(error.into());
+    };
+    match sender
+        .send_media(user_id, &context_token, data, file_name)
+        .await
+    {
+        Ok(()) => {
+            info!("sent media to {} with the mirrored context_token", user_id);
+            Ok(())
+        }
+        Err(fallback) => {
+            warn!(
+                "mirrored context_token media send failed for {}: {}",
                 user_id, fallback
             );
             Err(error.into())
