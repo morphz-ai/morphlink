@@ -169,14 +169,18 @@ struct ProgressEvent {
 }
 
 /// Decides which progress events reach the user, keyed by (user, thread-or-session).
-/// The first update of a thread is its background-task announcement and the
-/// terminal update closes it; both always go out. What happens in between is the
-/// user's `ProgressLevel`. Nothing is buffered, so nothing is delayed.
+/// The first update of a thread is replaced by a fixed execution-thread
+/// announcement (its original text is dropped) and the terminal update closes
+/// it; both always go out. What happens in between is the user's
+/// `ProgressLevel`. Nothing is buffered, so nothing is delayed.
 #[derive(Default)]
 struct ProgressGate {
     /// Keys whose announcement already went out.
     seen: HashSet<String>,
 }
+
+/// The fixed text sent when a thread's first progress update arrives.
+const THREAD_ANNOUNCEMENT: &str = "⏳ 已启动执行线程，处理中…";
 
 impl ProgressGate {
     fn key_of(ev: &ProgressEvent) -> String {
@@ -194,9 +198,13 @@ impl ProgressGate {
             self.seen.remove(&key);
             return Some(ev);
         }
-        // The first update of a thread announces the background task.
+        // The first update of a thread announces the execution thread with a
+        // fixed text; the original first message is dropped.
         if self.seen.insert(key) {
-            return Some(ev);
+            return Some(ProgressEvent {
+                text: THREAD_ANNOUNCEMENT.to_string(),
+                ..ev
+            });
         }
         match level {
             ProgressLevel::Notify => None,
@@ -780,7 +788,7 @@ mod tests {
     use super::{
         account_state_file, extract_attachments, extract_progress_marker, parse_progress_command,
         restore_session_entry, rewound_polled, trace_line, ProgressEvent, ProgressGate,
-        ProgressLevel, SessionEntry,
+        ProgressLevel, SessionEntry, THREAD_ANNOUNCEMENT,
     };
 
     #[test]
@@ -876,7 +884,7 @@ mod tests {
         let first = gate
             .gate(progress("u", "t1", 1, "spawned", false), level)
             .unwrap();
-        assert_eq!(first.text, "spawned");
+        assert_eq!(first.text, THREAD_ANNOUNCEMENT);
         assert!(gate
             .gate(progress("u", "t1", 2, "step a", false), level)
             .is_none());
@@ -890,7 +898,7 @@ mod tests {
         let out = gate
             .gate(progress("u", "t1", 4, "spawned again", false), level)
             .unwrap();
-        assert_eq!(out.text, "spawned again");
+        assert_eq!(out.text, THREAD_ANNOUNCEMENT);
     }
 
     #[test]
