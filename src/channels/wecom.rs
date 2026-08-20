@@ -844,14 +844,20 @@ async fn run_with_creds(creds: BotCreds, url: String, token: String, timeout: u6
             match bridge_for_delivery.poll_deliveries().await {
                 Ok(deliveries) => {
                     for delivery in deliveries {
-                        deliver_to_wecom(
+                        let (user_id, session_id, sequence) = delivery.ack_target();
+                        if deliver_to_wecom(
                             &client_for_delivery,
                             &account_for_delivery,
                             &routes_for_delivery,
                             &streams_for_delivery,
                             delivery,
                         )
-                        .await;
+                        .await
+                        {
+                            bridge_for_delivery
+                                .ack_delivered(&user_id, &session_id, sequence)
+                                .await;
+                        }
                     }
                 }
                 Err(e) => warn!("morphz event poll error: {e}"),
@@ -977,10 +983,10 @@ async fn deliver_to_wecom(
     routes: &Arc<Mutex<HashMap<String, Route>>>,
     streams: &Arc<Mutex<HashMap<String, StreamTurn>>>,
     delivery: BridgeDelivery,
-) {
+) -> bool {
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
-        | BridgeDelivery::NoReply { user_id }
+        | BridgeDelivery::NoReply { user_id, .. }
         | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
     };
 
@@ -1000,23 +1006,26 @@ async fn deliver_to_wecom(
             user_id,
             text,
             attachments,
+            ..
         } => {
             let outbound = format_wecom_outbound(text, &attachments);
             if outbound.is_empty() {
                 if let Some(turn) = turn {
-                    deliver_text(client, account_id, &user_id, &route, Some(turn), "").await;
+                    return deliver_text(client, account_id, &user_id, &route, Some(turn), "")
+                        .await;
                 }
-                return;
+                return true;
             }
-            deliver_text(client, account_id, &user_id, &route, turn, &outbound).await;
+            deliver_text(client, account_id, &user_id, &route, turn, &outbound).await
         }
-        BridgeDelivery::NoReply { user_id } => {
+        BridgeDelivery::NoReply { user_id, .. } => {
             info!("Morphz intentionally produced no reply for {user_id}");
             if let Some(turn) = turn {
-                deliver_text(client, account_id, &user_id, &route, Some(turn), "").await;
+                return deliver_text(client, account_id, &user_id, &route, Some(turn), "").await;
             }
+            true
         }
-        BridgeDelivery::RuntimeError { user_id, error } => {
+        BridgeDelivery::RuntimeError { user_id, error, .. } => {
             error!("Morphz runtime error for {user_id}: {error}");
             deliver_text(
                 client,
@@ -1026,7 +1035,7 @@ async fn deliver_to_wecom(
                 turn,
                 &format!("Runtime 处理消息时发生错误：{error}"),
             )
-            .await;
+            .await
         }
     }
 }
@@ -1092,7 +1101,7 @@ async fn deliver_text(
     route: &Route,
     turn: Option<StreamTurn>,
     text: &str,
-) {
+) -> bool {
     if let DeliveryMode::Stream { stream_id } = delivery_mode(turn.as_ref(), SystemTime::now()) {
         if let Some(turn) = turn {
             let chunks = if text.is_empty() {
@@ -1110,6 +1119,7 @@ async fn deliver_text(
                         stream_id,
                         first
                     );
+                    let mut ok = true;
                     for chunk in chunks.iter().skip(1) {
                         match send_markdown(client, route, chunk).await {
                             Ok(()) => println!(
@@ -1118,14 +1128,17 @@ async fn deliver_text(
                                 user_id,
                                 chunk
                             ),
-                            Err(e) => error!(
-                                "wecom send error for account {} user {}: {e}",
-                                preview_id(account_id),
-                                user_id
-                            ),
+                            Err(e) => {
+                                error!(
+                                    "wecom send error for account {} user {}: {e}",
+                                    preview_id(account_id),
+                                    user_id
+                                );
+                                ok = false;
+                            }
                         }
                     }
-                    return;
+                    return ok;
                 }
                 Err(e) => {
                     warn!("wecom stream delivery failed, falling back to send_message: {e}")
@@ -1135,8 +1148,9 @@ async fn deliver_text(
     }
 
     if text.is_empty() {
-        return;
+        return true;
     }
+    let mut ok = true;
     for chunk in safe_split_text(text, 3500) {
         match send_markdown(client, route, &chunk).await {
             Ok(()) => println!(
@@ -1145,13 +1159,17 @@ async fn deliver_text(
                 user_id,
                 chunk
             ),
-            Err(e) => error!(
-                "wecom send error for account {} user {}: {e}",
-                preview_id(account_id),
-                user_id
-            ),
+            Err(e) => {
+                error!(
+                    "wecom send error for account {} user {}: {e}",
+                    preview_id(account_id),
+                    user_id
+                );
+                ok = false;
+            }
         }
     }
+    ok
 }
 
 async fn send_markdown(client: &WSClient, route: &Route, text: &str) -> Result<()> {

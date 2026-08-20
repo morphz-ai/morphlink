@@ -56,6 +56,17 @@ fn telegram_cred_path_in(dir: &Path, bot_id: &str) -> PathBuf {
     dir.join(format!("credentials_{}.json", sanitize_account_id(bot_id)))
 }
 
+pub fn discord_cred_dir() -> PathBuf {
+    morphlink_home().join("discord")
+}
+
+/// Stable Discord credential path keyed by bot id.
+pub fn discord_cred_path_for(bot_id: &str) -> PathBuf {
+    let dir = discord_cred_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("credentials_{}.json", sanitize_account_id(bot_id)))
+}
+
 /// Stable WeCom credential path keyed by bot id.
 /// Leftover single-slot `credentials.json` is still listed, not written.
 pub fn wecom_cred_path_for(bot_id: &str) -> PathBuf {
@@ -66,6 +77,41 @@ pub fn wecom_cred_path_for(bot_id: &str) -> PathBuf {
 
 fn wecom_cred_path_in(dir: &Path, bot_id: &str) -> PathBuf {
     dir.join(format!("credentials_{}.json", sanitize_account_id(bot_id)))
+}
+
+pub fn feishu_cred_dir() -> PathBuf {
+    morphlink_home().join("feishu")
+}
+
+/// Stable Feishu credential path keyed by app id.
+/// Leftover single-slot `credentials.json` is still listed, not written.
+pub fn feishu_cred_path_for(app_id: &str) -> PathBuf {
+    let dir = feishu_cred_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    feishu_cred_path_in(&dir, app_id)
+}
+
+fn feishu_cred_path_in(dir: &Path, app_id: &str) -> PathBuf {
+    dir.join(format!("credentials_{}.json", sanitize_account_id(app_id)))
+}
+
+pub fn dingtalk_cred_dir() -> PathBuf {
+    morphlink_home().join("dingtalk")
+}
+
+/// Stable DingTalk credential path keyed by client id (AppKey).
+/// Leftover single-slot `credentials.json` is still listed, not written.
+pub fn dingtalk_cred_path_for(client_id: &str) -> PathBuf {
+    let dir = dingtalk_cred_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dingtalk_cred_path_in(&dir, client_id)
+}
+
+fn dingtalk_cred_path_in(dir: &Path, client_id: &str) -> PathBuf {
+    dir.join(format!(
+        "credentials_{}.json",
+        sanitize_account_id(client_id)
+    ))
 }
 
 fn wechat_cred_path_in(dir: &Path, user_id: &str) -> PathBuf {
@@ -176,6 +222,33 @@ pub fn peek_bot_id(path: &Path) -> Option<String> {
 /// Read Telegram bot id from a credential file.
 pub fn peek_telegram_bot_id(path: &Path) -> Option<String> {
     peek_bot_id(path)
+}
+
+/// Read Discord bot id from a credential file (stored as string snowflake).
+pub fn peek_discord_bot_id(path: &Path) -> Option<String> {
+    peek_bot_id(path)
+}
+
+/// Read Feishu app id from a credential file.
+pub fn peek_feishu_app_id(path: &Path) -> Option<String> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+    v.get("app_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Read DingTalk client id (AppKey) from a credential file.
+pub fn peek_dingtalk_client_id(path: &Path) -> Option<String> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+    v.get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
 }
 
 /// One-shot copy of leftover `~/.wechatbot/credentials*.json` into
@@ -380,6 +453,178 @@ pub fn replace_telegram_creds_for_bot(keep: &Path, bot_id: &str) -> Vec<PathBuf>
             continue;
         }
         if peek_telegram_bot_id(&path).as_deref() == Some(bot_id)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// Discord accounts MorphLink will start. Duplicate files for the same `bot_id`
+/// collapse to the newest copy.
+pub fn list_discord_accounts() -> Vec<PathBuf> {
+    collapse_duplicate_discord_creds(&discord_cred_dir())
+}
+
+fn collapse_duplicate_discord_creds(dir: &Path) -> Vec<PathBuf> {
+    let mut best: HashMap<String, PathBuf> = HashMap::new();
+    let mut unknown = Vec::new();
+    let mut losers: Vec<PathBuf> = Vec::new();
+
+    for path in credential_files_in(dir) {
+        let Some(bot_id) = peek_discord_bot_id(&path) else {
+            unknown.push(path);
+            continue;
+        };
+        match best.get(&bot_id) {
+            None => {
+                best.insert(bot_id, path);
+            }
+            Some(current) if cred_recency(&path) > cred_recency(current) => {
+                losers.push(current.clone());
+                best.insert(bot_id, path);
+            }
+            Some(_) => losers.push(path),
+        }
+    }
+
+    for path in &losers {
+        let _ = std::fs::remove_file(path);
+    }
+
+    let mut accounts: Vec<PathBuf> = best.into_values().collect();
+    accounts.extend(unknown);
+    accounts.sort();
+    accounts
+}
+
+/// Delete other Discord credential files that belong to `bot_id`, keeping `keep`.
+pub fn replace_discord_creds_for_bot(keep: &Path, bot_id: &str) -> Vec<PathBuf> {
+    let Some(dir) = keep.parent() else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for path in credential_files_in(dir) {
+        if path == keep {
+            continue;
+        }
+        if peek_discord_bot_id(&path).as_deref() == Some(bot_id)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// Feishu accounts MorphLink will start. Duplicate files for the same `app_id`
+/// collapse to the newest copy, including leftover single-slot `credentials.json`.
+pub fn list_feishu_accounts() -> Vec<PathBuf> {
+    collapse_duplicate_feishu_creds(&feishu_cred_dir())
+}
+
+fn collapse_duplicate_feishu_creds(dir: &Path) -> Vec<PathBuf> {
+    let mut best: HashMap<String, PathBuf> = HashMap::new();
+    let mut unknown = Vec::new();
+    let mut losers: Vec<PathBuf> = Vec::new();
+
+    for path in credential_files_in(dir) {
+        let Some(app_id) = peek_feishu_app_id(&path) else {
+            unknown.push(path);
+            continue;
+        };
+        match best.get(&app_id) {
+            None => {
+                best.insert(app_id, path);
+            }
+            Some(current) if cred_recency(&path) > cred_recency(current) => {
+                losers.push(current.clone());
+                best.insert(app_id, path);
+            }
+            Some(_) => losers.push(path),
+        }
+    }
+
+    for path in &losers {
+        let _ = std::fs::remove_file(path);
+    }
+
+    let mut accounts: Vec<PathBuf> = best.into_values().collect();
+    accounts.extend(unknown);
+    accounts.sort();
+    accounts
+}
+
+/// Delete other Feishu credential files that belong to `app_id`, keeping `keep`.
+pub fn replace_feishu_creds_for_app(keep: &Path, app_id: &str) -> Vec<PathBuf> {
+    let Some(dir) = keep.parent() else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for path in credential_files_in(dir) {
+        if path == keep {
+            continue;
+        }
+        if peek_feishu_app_id(&path).as_deref() == Some(app_id)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// DingTalk accounts MorphLink will start. Duplicate files for the same
+/// `client_id` collapse to the newest copy, including leftover single-slot
+/// `credentials.json`.
+pub fn list_dingtalk_accounts() -> Vec<PathBuf> {
+    collapse_duplicate_dingtalk_creds(&dingtalk_cred_dir())
+}
+
+fn collapse_duplicate_dingtalk_creds(dir: &Path) -> Vec<PathBuf> {
+    let mut best: HashMap<String, PathBuf> = HashMap::new();
+    let mut unknown = Vec::new();
+    let mut losers: Vec<PathBuf> = Vec::new();
+
+    for path in credential_files_in(dir) {
+        let Some(client_id) = peek_dingtalk_client_id(&path) else {
+            unknown.push(path);
+            continue;
+        };
+        match best.get(&client_id) {
+            None => {
+                best.insert(client_id, path);
+            }
+            Some(current) if cred_recency(&path) > cred_recency(current) => {
+                losers.push(current.clone());
+                best.insert(client_id, path);
+            }
+            Some(_) => losers.push(path),
+        }
+    }
+
+    for path in &losers {
+        let _ = std::fs::remove_file(path);
+    }
+
+    let mut accounts: Vec<PathBuf> = best.into_values().collect();
+    accounts.extend(unknown);
+    accounts.sort();
+    accounts
+}
+
+/// Delete other DingTalk credential files that belong to `client_id`, keeping `keep`.
+pub fn replace_dingtalk_creds_for_app(keep: &Path, client_id: &str) -> Vec<PathBuf> {
+    let Some(dir) = keep.parent() else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for path in credential_files_in(dir) {
+        if path == keep {
+            continue;
+        }
+        if peek_dingtalk_client_id(&path).as_deref() == Some(client_id)
             && std::fs::remove_file(&path).is_ok()
         {
             removed.push(path);
@@ -766,5 +1011,70 @@ mod tests {
         assert!(other.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collapse_same_discord_bot_keeps_newest_and_distinct_bots() {
+        let dir = std::env::temp_dir().join(format!(
+            "morphlink-discord-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = dir.join("credentials_a.json");
+        let newer = dir.join("credentials_b.json");
+        let other = dir.join("credentials_c.json");
+        std::fs::write(&older, r#"{"bot_id":"111","bot_token":"old"}"#).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(&newer, r#"{"bot_id":"111","bot_token":"new"}"#).unwrap();
+        std::fs::write(&other, r#"{"bot_id":"222","bot_token":"tok2"}"#).unwrap();
+
+        let listed = collapse_duplicate_discord_creds(&dir);
+        let ids: Vec<_> = listed
+            .iter()
+            .filter_map(|p| peek_discord_bot_id(p))
+            .collect();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(ids.contains(&"111".to_string()));
+        assert!(ids.contains(&"222".to_string()));
+        assert!(listed.contains(&newer));
+        assert!(!listed.contains(&older));
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(other.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_same_discord_bot_deletes_previous_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "morphlink-discord-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("credentials_old.json");
+        let keep = discord_cred_path_for("111");
+        let keep = dir.join(keep.file_name().unwrap());
+        let other = dir.join("credentials_222.json");
+        std::fs::write(&old, r#"{"bot_id":"111","bot_token":"old"}"#).unwrap();
+        std::fs::write(&keep, r#"{"bot_id":"111","bot_token":"new"}"#).unwrap();
+        std::fs::write(&other, r#"{"bot_id":"222","bot_token":"tok2"}"#).unwrap();
+
+        let removed = replace_discord_creds_for_bot(&keep, "111");
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists());
+        assert!(keep.exists());
+        assert!(other.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&keep);
     }
 }

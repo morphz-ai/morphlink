@@ -137,10 +137,10 @@ Session 状态文件按 `(channel_kind, account_id)` 两级隔离。这是对现
 
 各平台能力不对齐是常态，Envelope 层采用"尽力而为"语义：
 
-| 能力 | 微信 | 企微 aibot | Telegram | Slack | Discord |
-| --- | --- | --- | --- | --- | --- |
-| typing 提示 | ✅（4s 心跳） | ❌ | ✅ chat action | ❌ | ✅ |
-| stream-thinking | ❌ | ✅（inbound `reply_stream`；无回调降级 `send_message`） | — | — | — |
+| 能力 | 微信 | 企微 aibot | 飞书 | 钉钉 | Telegram | Slack | Discord |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| typing 提示 | ✅（4s 心跳） | ❌ | ❌ | ❌ 无原生 typing | ✅ chat action | ❌ | ✅ |
+| stream-thinking | ❌ | ✅ inbound `reply_stream`；无回调降级 `send_message` | ✅ 入站 CardKit「正在处理…」，回复写回同一张卡 | ✅ 入站 AI Card `INPUTING`（`正在处理…`），回复 `streaming` 后 `FINISHED`；失败降级 markdown | — | — | — |
 | 主动发起私信 | ✅ | 仅最近活跃会话/授权人 | ✅ | 需先开 DM channel | 需先开 DM channel |
 | 富文本 | 弱 | Markdown | Markdown/HTML | mrkdwn / blocks | Markdown / embeds |
 | 群聊/thread | 群聊 | 群聊 | 群组/topic | channel/thread | channel/thread |

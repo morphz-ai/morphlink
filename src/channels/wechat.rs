@@ -116,13 +116,19 @@ pub async fn run_account(
             match bridge_for_delivery.poll_deliveries().await {
                 Ok(deliveries) => {
                     for delivery in deliveries {
-                        deliver_to_wechat(
+                        let (user_id, session_id, sequence) = delivery.ack_target();
+                        if deliver_to_wechat(
                             &bot_for_delivery,
                             &account_for_delivery,
                             delivery,
                             &typing_for_delivery,
                         )
-                        .await;
+                        .await
+                        {
+                            bridge_for_delivery
+                                .ack_delivered(&user_id, &session_id, sequence)
+                                .await;
+                        }
                     }
                 }
                 Err(e) => warn!("morphz event poll error: {}", e),
@@ -256,22 +262,25 @@ async fn deliver_to_wechat(
     wechat_account_id: &str,
     delivery: BridgeDelivery,
     typing_ctrl: &TypingController,
-) {
+) -> bool {
     let target_user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. } => user_id.clone(),
-        BridgeDelivery::NoReply { user_id } => user_id.clone(),
+        BridgeDelivery::NoReply { user_id, .. } => user_id.clone(),
         BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
     };
 
-    match delivery {
+    let delivered = match delivery {
         BridgeDelivery::Reply {
             user_id,
             text,
             attachments,
+            ..
         } => {
+            let mut ok = true;
             if !text.is_empty() {
                 for chunk in safe_split_text(&text, 3500) {
                     let mut retries = 3;
+                    let mut sent = false;
                     while retries > 0 {
                         match bot.send(&user_id, &chunk).await {
                             Ok(_) => {
@@ -279,6 +288,7 @@ async fn deliver_to_wechat(
                                     "[wechat-delivered] account={} user={} text={}",
                                     wechat_account_id, user_id, chunk
                                 );
+                                sent = true;
                                 break;
                             }
                             Err(e) => {
@@ -290,6 +300,9 @@ async fn deliver_to_wechat(
                                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                             }
                         }
+                    }
+                    if !sent {
+                        ok = false;
                     }
                 }
             }
@@ -321,19 +334,22 @@ async fn deliver_to_wechat(
                     Err(e) => warn!("failed to read attachment {}: {}", path, e),
                 }
             }
+            ok
         }
-        BridgeDelivery::NoReply { user_id } => {
+        BridgeDelivery::NoReply { user_id, .. } => {
             info!("Morphz intentionally produced no reply for {}", user_id);
+            true
         }
-        BridgeDelivery::RuntimeError { user_id, error } => {
+        BridgeDelivery::RuntimeError { user_id, error, .. } => {
             error!("Morphz runtime error for {}: {}", user_id, error);
-            let _ = bot
-                .send(&user_id, &format!("Runtime 处理消息时发生错误：{}", error))
-                .await;
+            bot.send(&user_id, &format!("Runtime 处理消息时发生错误：{}", error))
+                .await
+                .is_ok()
         }
-    }
+    };
 
     typing_ctrl.stop_typing(&target_user_id).await;
+    delivered
 }
 
 /// BotOptions with terminal QR code display callback.
@@ -427,7 +443,11 @@ impl TypingController {
         tokio::spawn(async move {
             let _ = bot.send_typing(&user_id_str).await;
             let start = tokio::time::Instant::now();
-            let max_duration = std::time::Duration::from_secs(180);
+            // Safety net only: stop_typing() is the normal way out. A hard cap of
+            // 180s made the indicator vanish whenever a background turn ran longer
+            // than 3 minutes (regression); keep it alive for long turns and cap at
+            // 1 hour purely to avoid a leaked task on a missed stop.
+            let max_duration = std::time::Duration::from_secs(3600);
             let interval = std::time::Duration::from_secs(4);
 
             loop {

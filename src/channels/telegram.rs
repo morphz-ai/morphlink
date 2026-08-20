@@ -546,14 +546,20 @@ async fn run_with_creds(
             match bridge_for_delivery.poll_deliveries().await {
                 Ok(deliveries) => {
                     for delivery in deliveries {
-                        deliver_to_telegram(
+                        let (user_id, session_id, sequence) = delivery.ack_target();
+                        if deliver_to_telegram(
                             &client_for_delivery,
                             &token_for_delivery,
                             &account_for_delivery,
                             &routes_for_delivery,
                             delivery,
                         )
-                        .await;
+                        .await
+                        {
+                            bridge_for_delivery
+                                .ack_delivered(&user_id, &session_id, sequence)
+                                .await;
+                        }
                     }
                 }
                 Err(e) => warn!("morphz event poll error: {e}"),
@@ -617,10 +623,10 @@ async fn deliver_to_telegram(
     account_id: &str,
     routes: &Arc<Mutex<HashMap<String, i64>>>,
     delivery: BridgeDelivery,
-) {
+) -> bool {
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
-        | BridgeDelivery::NoReply { user_id }
+        | BridgeDelivery::NoReply { user_id, .. }
         | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
     };
 
@@ -632,7 +638,7 @@ async fn deliver_to_telegram(
     };
     let Some(chat_id) = chat_id else {
         warn!("telegram no chat_id for {user_id}; dropping delivery");
-        return;
+        return false;
     };
 
     match delivery {
@@ -640,34 +646,40 @@ async fn deliver_to_telegram(
             user_id,
             text,
             attachments,
+            ..
         } => {
             let outbound = format_telegram_outbound(text, &attachments);
             if outbound.is_empty() {
-                return;
+                return true;
             }
+            let mut ok = true;
             for chunk in safe_split_text(&outbound, 3500) {
                 match send_text(client, bot_token, chat_id, &chunk).await {
                     Ok(()) => println!(
                         "[telegram-delivered] account={account_id} user={user_id} text={chunk}"
                     ),
                     Err(e) => {
-                        error!("telegram send error for account {account_id} user {user_id}: {e}")
+                        error!("telegram send error for account {account_id} user {user_id}: {e}");
+                        ok = false;
                     }
                 }
             }
+            ok
         }
-        BridgeDelivery::NoReply { user_id } => {
+        BridgeDelivery::NoReply { user_id, .. } => {
             info!("Morphz intentionally produced no reply for {user_id}");
+            true
         }
-        BridgeDelivery::RuntimeError { user_id, error } => {
+        BridgeDelivery::RuntimeError { user_id, error, .. } => {
             error!("Morphz runtime error for {user_id}: {error}");
-            let _ = send_text(
+            send_text(
                 client,
                 bot_token,
                 chat_id,
                 &format!("Runtime 处理消息时发生错误：{error}"),
             )
-            .await;
+            .await
+            .is_ok()
         }
     }
 }

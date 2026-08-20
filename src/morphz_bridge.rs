@@ -72,7 +72,23 @@ struct Event {
 #[derive(Clone, Serialize, Deserialize)]
 struct SessionEntry {
     session_id: String,
+    /// Durable cursor: advanced only by ack_delivered after the channel
+    /// confirms delivery, and persisted. A crash before ack replays the
+    /// event on restart (at-least-once delivery).
     cursor: i64,
+    /// In-process fetch watermark. Prevents re-fetching events already
+    /// returned by poll_deliveries in this process. Not a restart cursor:
+    /// on load it is reset to `cursor`. Missing in old files (serde default 0).
+    #[serde(default)]
+    polled: i64,
+}
+
+/// Durable restart position is `cursor`. Using a missing/stale `polled`
+/// either replays the whole Event Ledger (default 0) or skips unacked
+/// deliveries (`polled` > `cursor`).
+fn restore_session_entry(mut entry: SessionEntry) -> SessionEntry {
+    entry.polled = entry.cursor;
+    entry
 }
 
 /// Receipt returned as soon as Morphz has durably accepted the user message.
@@ -81,20 +97,54 @@ pub struct SubmitReceipt {
     pub event_id: Option<String>,
 }
 
-/// A terminal Session event ready to be delivered to the corresponding WeChat user.
+/// A terminal Session event ready to be delivered to the corresponding channel user.
+///
+/// Each delivery carries its source `(session_id, sequence)` so the channel can
+/// ack it via `MorphzBridge::ack_delivered` after a successful send.
 pub enum BridgeDelivery {
     Reply {
         user_id: String,
+        session_id: String,
+        sequence: i64,
         text: String,
         attachments: Vec<String>,
     },
     NoReply {
         user_id: String,
+        session_id: String,
+        sequence: i64,
     },
     RuntimeError {
         user_id: String,
+        session_id: String,
+        sequence: i64,
         error: String,
     },
+}
+
+impl BridgeDelivery {
+    /// (user_id, session_id, sequence) to pass to ack_delivered on success.
+    pub fn ack_target(&self) -> (String, String, i64) {
+        match self {
+            BridgeDelivery::Reply {
+                user_id,
+                session_id,
+                sequence,
+                ..
+            }
+            | BridgeDelivery::NoReply {
+                user_id,
+                session_id,
+                sequence,
+            }
+            | BridgeDelivery::RuntimeError {
+                user_id,
+                session_id,
+                sequence,
+                ..
+            } => (user_id.clone(), session_id.clone(), *sequence),
+        }
+    }
 }
 
 /// Extract `[file:/path/to/file]` markers from reply text.
@@ -141,13 +191,14 @@ impl MorphzBridge {
         let mut sessions = HashMap::new();
         if let Ok(data) = std::fs::read_to_string(&sessions_file) {
             if let Ok(map) = serde_json::from_str::<HashMap<String, SessionEntry>>(&data) {
-                for (uid, entry) in &map {
+                for (uid, entry) in map {
+                    let entry = restore_session_entry(entry);
                     info!(
                         "restored session mapping for channel {} account {}: {} -> {} (cursor={})",
                         channel, account_id, uid, entry.session_id, entry.cursor
                     );
+                    sessions.insert(uid, entry);
                 }
-                sessions = map;
             }
         }
 
@@ -234,6 +285,7 @@ impl MorphzBridge {
             SessionEntry {
                 session_id: session.id.clone(),
                 cursor: 0,
+                polled: 0,
             },
         );
         self.save_sessions().await;
@@ -298,7 +350,9 @@ impl MorphzBridge {
         Err(anyhow!("send message failed after session rebuild"))
     }
 
-    /// Poll all known Sessions once. This is the only method that advances event cursors.
+    /// Poll all known Sessions once. Advances only the in-memory `polled`
+    /// position; the durable `cursor` moves exclusively through ack_delivered,
+    /// after the channel confirms delivery.
     /// It may run concurrently with submit_message(), but callers must run only one poller.
     pub async fn poll_deliveries(&self) -> Result<Vec<BridgeDelivery>> {
         let sessions: Vec<(String, SessionEntry)> = self
@@ -310,12 +364,12 @@ impl MorphzBridge {
             .collect();
 
         let mut deliveries = Vec::new();
-        let mut cursor_updates: Vec<(String, String, i64)> = Vec::new();
+        let mut polled_updates: Vec<(String, String, i64)> = Vec::new();
 
         for (user_id, entry) in sessions {
             let events_url = format!(
                 "{}/api/sessions/{}/events?after_sequence={}&limit=200",
-                self.base_url, entry.session_id, entry.cursor
+                self.base_url, entry.session_id, entry.polled
             );
             let resp = match self
                 .client
@@ -346,9 +400,14 @@ impl MorphzBridge {
                 }
             };
 
-            let mut last_sequence = entry.cursor;
+            let mut last_polled = entry.polled;
             for event in events_resp.events {
-                last_sequence = last_sequence.max(event.sequence);
+                last_polled = last_polled.max(event.sequence);
+                if event.sequence <= entry.cursor {
+                    continue;
+                }
+                let session_id = entry.session_id.clone();
+                let sequence = event.sequence;
                 match event.topic.as_str() {
                     "chat/reply" => {
                         let raw = event
@@ -359,12 +418,16 @@ impl MorphzBridge {
                         let (text, attachments) = extract_attachments(raw);
                         deliveries.push(BridgeDelivery::Reply {
                             user_id: user_id.clone(),
+                            session_id,
+                            sequence,
                             text,
                             attachments,
                         });
                     }
                     "chat/no_reply" => deliveries.push(BridgeDelivery::NoReply {
                         user_id: user_id.clone(),
+                        session_id,
+                        sequence,
                     }),
                     "chat/runtime_error" => {
                         let error = event
@@ -375,6 +438,8 @@ impl MorphzBridge {
                             .to_string();
                         deliveries.push(BridgeDelivery::RuntimeError {
                             user_id: user_id.clone(),
+                            session_id,
+                            sequence,
                             error,
                         });
                     }
@@ -382,32 +447,49 @@ impl MorphzBridge {
                 }
             }
 
-            if last_sequence > entry.cursor {
-                cursor_updates.push((user_id, entry.session_id, last_sequence));
+            if last_polled > entry.polled {
+                polled_updates.push((user_id, entry.session_id, last_polled));
             }
         }
 
-        if !cursor_updates.is_empty() {
+        if !polled_updates.is_empty() {
             let mut state = self.sessions.lock().await;
-            for (user_id, session_id, cursor) in cursor_updates {
+            for (user_id, session_id, polled) in polled_updates {
                 // Do not apply an update from an old Session after a concurrent Session rebuild.
                 if let Some(current) = state.get_mut(&user_id) {
                     if current.session_id == session_id {
-                        current.cursor = current.cursor.max(cursor);
+                        current.polled = current.polled.max(polled);
                     }
                 }
             }
-            drop(state);
-            self.save_sessions().await;
         }
 
         Ok(deliveries)
+    }
+
+    /// Advance and persist the durable cursor after the channel confirms delivery.
+    /// Events not acked before a crash are replayed on the next process start.
+    pub async fn ack_delivered(&self, user_id: &str, session_id: &str, sequence: i64) {
+        let changed = {
+            let mut state = self.sessions.lock().await;
+            match state.get_mut(user_id) {
+                // Ignore acks from a rebuilt (stale) Session.
+                Some(current) if current.session_id == session_id && sequence > current.cursor => {
+                    current.cursor = sequence;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.save_sessions().await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{account_state_file, extract_attachments};
+    use super::{account_state_file, extract_attachments, restore_session_entry, SessionEntry};
 
     #[test]
     fn extracts_file_markers_and_keeps_text() {
@@ -442,5 +524,33 @@ mod tests {
         let wecom = wecom.to_string_lossy().replace('\\', "/");
         assert!(wechat.ends_with("sessions/wechat/bot-a.json"), "{wechat}");
         assert!(wecom.ends_with("sessions/wecom/bot-a.json"), "{wecom}");
+    }
+
+    #[test]
+    fn restore_resets_stale_or_missing_polled_to_cursor() {
+        let missing_polled = restore_session_entry(SessionEntry {
+            session_id: "s1".into(),
+            cursor: 27972,
+            polled: 0,
+        });
+        assert_eq!(missing_polled.polled, 27972);
+
+        let ahead_of_cursor = restore_session_entry(SessionEntry {
+            session_id: "s1".into(),
+            cursor: 100,
+            polled: 200,
+        });
+        assert_eq!(ahead_of_cursor.polled, 100);
+        assert_eq!(ahead_of_cursor.cursor, 100);
+    }
+
+    #[test]
+    fn old_session_file_without_polled_deserializes_to_zero() {
+        let entry: SessionEntry =
+            serde_json::from_str(r#"{"session_id":"s1","cursor":27972}"#).unwrap();
+        assert_eq!(entry.cursor, 27972);
+        assert_eq!(entry.polled, 0);
+        let restored = restore_session_entry(entry);
+        assert_eq!(restored.polled, 27972);
     }
 }
