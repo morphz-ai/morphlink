@@ -588,7 +588,8 @@ async fn deliver_to_discord(
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
         | BridgeDelivery::NoReply { user_id, .. }
-        | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
+        | BridgeDelivery::RuntimeError { user_id, .. }
+        | BridgeDelivery::Progress { user_id, .. } => user_id.clone(),
     };
 
     let channel_id = {
@@ -641,6 +642,23 @@ async fn deliver_to_discord(
             )
             .await
             .is_ok()
+        }
+        BridgeDelivery::Progress { user_id, text, .. } => {
+            let mut ok = true;
+            for chunk in safe_split_text(&text, MAX_MESSAGE_CHARS) {
+                match api_send(client, bot_token, &channel_id, &chunk).await {
+                    Ok(()) => println!(
+                        "[discord-delivered] account={account_id} user={user_id} progress={chunk}"
+                    ),
+                    Err(e) => {
+                        error!(
+                            "discord progress send error for account {account_id} user {user_id}: {e}"
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            ok
         }
     }
 }

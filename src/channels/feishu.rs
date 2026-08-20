@@ -478,6 +478,9 @@ struct PendingCard {
 
 type PendingCards = Arc<Mutex<HashMap<String, PendingCard>>>;
 
+/// In-place progress card per background Thread: (card_id, next refresh sequence).
+type ProgressCards = Arc<Mutex<HashMap<String, (String, i64)>>>;
+
 /// Cumulative prefixes of `text`, each at least STREAM_CHUNK_CHARS longer than
 /// the previous one and cut on a line boundary when one is nearby. CardKit
 /// expects the accumulated full text on every refresh, not a delta, so the last
@@ -679,6 +682,64 @@ async fn deliver_streaming_card(
     .await
     {
         warn!("feishu card {card_id} delivered but closing streaming mode failed: {e}");
+    }
+    Ok(())
+}
+
+/// Create or refresh one CardKit card per background Thread. The card stays in
+/// streaming mode so every progress event rewrites the same bubble; the terminal
+/// update closes streaming. Sequence numbers must strictly increase per card, so
+/// the map tracks the next one (creation consumed sequence 1).
+async fn update_progress_card(
+    client: &reqwest::Client,
+    creds: &AppCreds,
+    cache: &Arc<Mutex<Option<TokenCache>>>,
+    receive_id: &str,
+    receive_id_type: &str,
+    text: &str,
+    terminal: bool,
+    cards: &ProgressCards,
+    key: &str,
+) -> Result<()> {
+    let existing = cards.lock().await.get(key).cloned();
+    let token = tenant_token(client, creds, cache).await?;
+    let (card_id, sequence) = match existing {
+        Some((id, seq)) => (id, seq),
+        None => (
+            create_card(client, &token, receive_id, receive_id_type, text).await?,
+            2,
+        ),
+    };
+    if sequence > 2 {
+        open_api_call(
+            client,
+            &token,
+            reqwest::Method::PUT,
+            &format!("/open-apis/cardkit/v1/cards/{card_id}/elements/{CARD_ELEMENT_ID}/content"),
+            &element_content_body(text, sequence),
+            "cardkit progress update",
+        )
+        .await?;
+    }
+    if terminal {
+        if let Err(e) = open_api_call(
+            client,
+            &token,
+            reqwest::Method::PATCH,
+            &format!("/open-apis/cardkit/v1/cards/{card_id}/settings"),
+            &card_settings_body(sequence + 1)?,
+            "cardkit close progress stream",
+        )
+        .await
+        {
+            warn!("feishu progress card {card_id} close failed: {e}");
+        }
+        cards.lock().await.remove(key);
+    } else {
+        cards
+            .lock()
+            .await
+            .insert(key.to_string(), (card_id, sequence + 1));
     }
     Ok(())
 }
@@ -890,6 +951,7 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
     let client = http_client(Duration::from_secs(60))?;
     let token_cache: Arc<Mutex<Option<TokenCache>>> = Arc::new(Mutex::new(None));
     let pending_cards: PendingCards = Arc::new(Mutex::new(HashMap::new()));
+    let progress_cards: ProgressCards = Arc::new(Mutex::new(HashMap::new()));
 
     let deliver_bridge = bridge.clone();
     let deliver_routes = Arc::clone(&routes);
@@ -898,6 +960,7 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
     let deliver_cache = Arc::clone(&token_cache);
     let deliver_account = account_id.clone();
     let deliver_pending = Arc::clone(&pending_cards);
+    let deliver_progress = Arc::clone(&progress_cards);
     tokio::spawn(async move {
         loop {
             match deliver_bridge.poll_deliveries().await {
@@ -911,6 +974,7 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
                             &deliver_account,
                             &deliver_routes,
                             &deliver_pending,
+                            &deliver_progress,
                             delivery,
                         )
                         .await
@@ -1144,12 +1208,14 @@ async fn deliver_to_feishu(
     account_id: &str,
     routes: &Arc<Mutex<HashMap<String, (String, String)>>>,
     pending_cards: &PendingCards,
+    progress_cards: &ProgressCards,
     delivery: BridgeDelivery,
 ) -> bool {
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
         | BridgeDelivery::NoReply { user_id, .. }
-        | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
+        | BridgeDelivery::RuntimeError { user_id, .. }
+        | BridgeDelivery::Progress { user_id, .. } => user_id.clone(),
     };
 
     let route = {
@@ -1271,6 +1337,46 @@ async fn deliver_to_feishu(
             )
             .await
             .is_ok()
+        }
+        BridgeDelivery::Progress {
+            user_id,
+            text,
+            thread_id,
+            session_id,
+            terminal,
+            ..
+        } => {
+            let key = thread_id.unwrap_or(session_id);
+            match update_progress_card(
+                client,
+                creds,
+                token_cache,
+                &receive_id,
+                &receive_id_type,
+                &text,
+                terminal,
+                progress_cards,
+                &key,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(
+                        "feishu progress card failed for account {account_id} user {user_id}: {e}; falling back to plain text"
+                    );
+                    api_send(
+                        client,
+                        creds,
+                        token_cache,
+                        &receive_id,
+                        &receive_id_type,
+                        &text,
+                    )
+                    .await
+                    .is_ok()
+                }
+            }
         }
     }
 }

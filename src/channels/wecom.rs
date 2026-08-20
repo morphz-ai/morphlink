@@ -987,7 +987,8 @@ async fn deliver_to_wecom(
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
         | BridgeDelivery::NoReply { user_id, .. }
-        | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
+        | BridgeDelivery::RuntimeError { user_id, .. }
+        | BridgeDelivery::Progress { user_id, .. } => user_id.clone(),
     };
 
     let route = {
@@ -1036,6 +1037,30 @@ async fn deliver_to_wecom(
                 &format!("Runtime 处理消息时发生错误：{error}"),
             )
             .await
+        }
+        BridgeDelivery::Progress { user_id, text, .. } => {
+            // A stream reply requires a live inbound callback frame; progress is
+            // delivered as proactive markdown instead (the Runtime already batches).
+            let mut ok = true;
+            for chunk in safe_split_text(&text, 3500) {
+                match send_markdown(client, &route, &chunk).await {
+                    Ok(()) => println!(
+                        "[wecom-delivered] account={} user={} progress={}",
+                        preview_id(account_id),
+                        user_id,
+                        chunk
+                    ),
+                    Err(e) => {
+                        error!(
+                            "wecom progress send error for account {} user {}: {e}",
+                            preview_id(account_id),
+                            user_id
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            ok
         }
     }
 }

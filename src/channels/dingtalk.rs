@@ -1051,6 +1051,40 @@ async fn deliver_ai_card(
     Ok(())
 }
 
+/// In-place progress card per background Thread: thread/session key → outTrackId.
+type ProgressCards = Arc<Mutex<HashMap<String, String>>>;
+
+/// Create or update one AI Card per background Thread; the terminal update marks
+/// the card FINISHED.
+async fn update_progress_card(
+    client: &reqwest::Client,
+    creds: &AppCreds,
+    cache: &Arc<Mutex<Option<TokenCache>>>,
+    route: &Route,
+    text: &str,
+    terminal: bool,
+    cards: &ProgressCards,
+    key: &str,
+) -> Result<()> {
+    let existing = cards.lock().await.get(key).cloned();
+    let card_id = match existing {
+        Some(id) => id,
+        None => create_and_deliver_card(client, creds, cache, route).await?,
+    };
+    stream_card_content(client, creds, cache, &card_id, text, terminal).await?;
+    if terminal {
+        if let Err(e) =
+            put_card_status(client, creds, cache, &card_id, CARD_STATUS_FINISHED, text).await
+        {
+            warn!("dingtalk progress card {card_id} FINISHED update failed: {e}");
+        }
+        cards.lock().await.remove(key);
+    } else {
+        cards.lock().await.insert(key.to_string(), card_id);
+    }
+    Ok(())
+}
+
 struct StreamConnection {
     endpoint: String,
     ticket: String,
@@ -1153,12 +1187,14 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
     let bridge = MorphzBridge::new(&url, &token, timeout, &account_id, CHANNEL);
     let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::new(Mutex::new(HashMap::new()));
     let pending_cards: PendingCards = Arc::new(Mutex::new(HashMap::new()));
+    let progress_cards: ProgressCards = Arc::new(Mutex::new(HashMap::new()));
     let client = http_client(Duration::from_secs(60))?;
     let token_cache: Arc<Mutex<Option<TokenCache>>> = Arc::new(Mutex::new(None));
 
     let deliver_bridge = bridge.clone();
     let deliver_routes = Arc::clone(&routes);
     let deliver_pending = Arc::clone(&pending_cards);
+    let deliver_progress = Arc::clone(&progress_cards);
     let deliver_client = client.clone();
     let deliver_creds = creds.clone();
     let deliver_cache = Arc::clone(&token_cache);
@@ -1176,6 +1212,7 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
                             &deliver_account,
                             &deliver_routes,
                             &deliver_pending,
+                            &deliver_progress,
                             delivery,
                         )
                         .await
@@ -1347,12 +1384,14 @@ async fn deliver_to_dingtalk(
     account_id: &str,
     routes: &Arc<Mutex<HashMap<String, Route>>>,
     pending_cards: &PendingCards,
+    progress_cards: &ProgressCards,
     delivery: BridgeDelivery,
 ) -> bool {
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
         | BridgeDelivery::NoReply { user_id, .. }
-        | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
+        | BridgeDelivery::RuntimeError { user_id, .. }
+        | BridgeDelivery::Progress { user_id, .. } => user_id.clone(),
     };
 
     let route = {
@@ -1445,6 +1484,38 @@ async fn deliver_to_dingtalk(
             send_text(client, creds, token_cache, &route, &text)
                 .await
                 .is_ok()
+        }
+        BridgeDelivery::Progress {
+            user_id,
+            text,
+            thread_id,
+            session_id,
+            terminal,
+            ..
+        } => {
+            let key = thread_id.unwrap_or(session_id);
+            match update_progress_card(
+                client,
+                creds,
+                token_cache,
+                &route,
+                &text,
+                terminal,
+                progress_cards,
+                &key,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(
+                        "dingtalk progress card failed for account {account_id} user {user_id}: {e}; falling back to markdown"
+                    );
+                    send_text(client, creds, token_cache, &route, &text)
+                        .await
+                        .is_ok()
+                }
+            }
         }
     }
 }

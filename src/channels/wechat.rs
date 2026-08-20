@@ -263,10 +263,33 @@ async fn deliver_to_wechat(
     delivery: BridgeDelivery,
     typing_ctrl: &TypingController,
 ) -> bool {
+    // Progress is plain restrained text on WeChat and must not stop the typing
+    // indicator, so it returns before the terminal-delivery path.
+    if let BridgeDelivery::Progress { user_id, text, .. } = &delivery {
+        let mut ok = true;
+        for chunk in safe_split_text(text, 3500) {
+            match bot.send(user_id, &chunk).await {
+                Ok(_) => println!(
+                    "[wechat-delivered] account={} user={} progress={}",
+                    wechat_account_id, user_id, chunk
+                ),
+                Err(e) => {
+                    warn!(
+                        "wechat progress send error for account {} user {}: {}",
+                        wechat_account_id, user_id, e
+                    );
+                    ok = false;
+                }
+            }
+        }
+        return ok;
+    }
+
     let target_user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. } => user_id.clone(),
         BridgeDelivery::NoReply { user_id, .. } => user_id.clone(),
         BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
+        BridgeDelivery::Progress { user_id, .. } => user_id.clone(),
     };
 
     let delivered = match delivery {
@@ -345,6 +368,9 @@ async fn deliver_to_wechat(
             bot.send(&user_id, &format!("Runtime 处理消息时发生错误：{}", error))
                 .await
                 .is_ok()
+        }
+        BridgeDelivery::Progress { .. } => {
+            unreachable!("progress deliveries return before the terminal match")
         }
     };
 

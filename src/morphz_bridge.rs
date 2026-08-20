@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -19,6 +20,10 @@ pub struct MorphzBridge {
     channel: String,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     sessions_file: PathBuf,
+    /// Batching/verbosity gate for `chat/progress` events. The Runtime emits
+    /// the complete progress stream; how much of it reaches the channel user,
+    /// and how often, is decided here at the delivery layer.
+    progress: Arc<Mutex<ProgressGate>>,
 }
 
 #[derive(Serialize)]
@@ -97,6 +102,169 @@ pub struct SubmitReceipt {
     pub event_id: Option<String>,
 }
 
+/// How much progress traffic reaches the channel user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verbosity {
+    /// Only terminal progress (completion/failure) is delivered.
+    Quiet,
+    /// The first progress of a thread goes out immediately; later updates are
+    /// aggregated and flushed every `flush_after`.
+    Normal,
+    /// Every progress event is delivered as it arrives.
+    Verbose,
+}
+
+impl Verbosity {
+    fn from_env() -> Self {
+        match std::env::var("MORPHLINK_PROGRESS_VERBOSITY").as_deref() {
+            Ok("quiet") => Verbosity::Quiet,
+            Ok("verbose") => Verbosity::Verbose,
+            _ => Verbosity::Normal,
+        }
+    }
+}
+
+/// Aggregation window for buffered progress; `MORPHLINK_PROGRESS_FLUSH_SECS`
+/// overrides the 15s default.
+fn progress_flush_interval() -> Duration {
+    std::env::var("MORPHLINK_PROGRESS_FLUSH_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(15))
+}
+
+/// One `chat/progress` event inside the gating pipeline.
+#[derive(Clone)]
+struct ProgressEvent {
+    user_id: String,
+    session_id: String,
+    sequence: i64,
+    text: String,
+    kind: Option<String>,
+    thread_id: Option<String>,
+    terminal: bool,
+}
+
+/// Buffered updates of one (user, thread) awaiting the next flush.
+struct ProgressBuffer {
+    user_id: String,
+    session_id: String,
+    thread_id: Option<String>,
+    kind: Option<String>,
+    texts: Vec<String>,
+    max_sequence: i64,
+    since: Instant,
+}
+
+impl ProgressBuffer {
+    fn into_event(self, terminal: bool) -> ProgressEvent {
+        ProgressEvent {
+            user_id: self.user_id,
+            session_id: self.session_id,
+            sequence: self.max_sequence,
+            text: self.texts.join("\n"),
+            kind: self.kind,
+            thread_id: self.thread_id,
+            terminal,
+        }
+    }
+}
+
+/// Decides which progress events are delivered immediately and which are
+/// aggregated into a delayed batch. Keyed by (user, thread-or-session).
+struct ProgressGate {
+    verbosity: Verbosity,
+    flush_after: Duration,
+    /// Keys whose first progress already went out.
+    seen: HashSet<String>,
+    buffers: HashMap<String, ProgressBuffer>,
+}
+
+impl ProgressGate {
+    fn new(verbosity: Verbosity, flush_after: Duration) -> Self {
+        Self {
+            verbosity,
+            flush_after,
+            seen: HashSet::new(),
+            buffers: HashMap::new(),
+        }
+    }
+
+    fn key_of(ev: &ProgressEvent) -> String {
+        format!(
+            "{}:{}",
+            ev.user_id,
+            ev.thread_id.as_deref().unwrap_or(&ev.session_id)
+        )
+    }
+
+    /// Gate one incoming progress event; `Some` means deliver it now.
+    fn gate(&mut self, ev: ProgressEvent, now: Instant) -> Option<ProgressEvent> {
+        let key = Self::key_of(&ev);
+        match self.verbosity {
+            Verbosity::Verbose => Some(ev),
+            Verbosity::Quiet => {
+                if ev.terminal {
+                    self.seen.remove(&key);
+                    Some(ev)
+                } else {
+                    None
+                }
+            }
+            Verbosity::Normal => {
+                if ev.terminal {
+                    self.seen.remove(&key);
+                    if let Some(mut buf) = self.buffers.remove(&key) {
+                        buf.texts.push(ev.text);
+                        buf.max_sequence = buf.max_sequence.max(ev.sequence);
+                        if ev.kind.is_some() {
+                            buf.kind = ev.kind;
+                        }
+                        return Some(buf.into_event(true));
+                    }
+                    return Some(ev);
+                }
+                // First progress of a thread is the spawn notification: immediate.
+                if self.seen.insert(key.clone()) {
+                    return Some(ev);
+                }
+                let buf = self.buffers.entry(key).or_insert_with(|| ProgressBuffer {
+                    user_id: ev.user_id.clone(),
+                    session_id: ev.session_id.clone(),
+                    thread_id: ev.thread_id.clone(),
+                    kind: None,
+                    texts: Vec::new(),
+                    max_sequence: ev.sequence,
+                    since: now,
+                });
+                buf.texts.push(ev.text);
+                buf.max_sequence = buf.max_sequence.max(ev.sequence);
+                if ev.kind.is_some() {
+                    buf.kind = ev.kind;
+                }
+                None
+            }
+        }
+    }
+
+    /// Pop buffers that have waited at least `flush_after`, as one aggregated
+    /// non-terminal event each.
+    fn flush_due(&mut self, now: Instant) -> Vec<ProgressEvent> {
+        let due: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| now.duration_since(b.since) >= self.flush_after)
+            .map(|(k, _)| k.clone())
+            .collect();
+        due.into_iter()
+            .filter_map(|k| self.buffers.remove(&k))
+            .map(|b| b.into_event(false))
+            .collect()
+    }
+}
+
 /// A terminal Session event ready to be delivered to the corresponding channel user.
 ///
 /// Each delivery carries its source `(session_id, sequence)` so the channel can
@@ -120,6 +288,18 @@ pub enum BridgeDelivery {
         sequence: i64,
         error: String,
     },
+    /// Non-terminal progress (`chat/progress`). `thread_id` identifies the
+    /// background Thread the progress belongs to, so card-capable channels can
+    /// refresh one card in place per Thread; `terminal` marks the last update.
+    Progress {
+        user_id: String,
+        session_id: String,
+        sequence: i64,
+        text: String,
+        kind: Option<String>,
+        thread_id: Option<String>,
+        terminal: bool,
+    },
 }
 
 impl BridgeDelivery {
@@ -138,6 +318,12 @@ impl BridgeDelivery {
                 sequence,
             }
             | BridgeDelivery::RuntimeError {
+                user_id,
+                session_id,
+                sequence,
+                ..
+            }
+            | BridgeDelivery::Progress {
                 user_id,
                 session_id,
                 sequence,
@@ -212,6 +398,10 @@ impl MorphzBridge {
             channel: channel.to_string(),
             sessions: Arc::new(Mutex::new(sessions)),
             sessions_file,
+            progress: Arc::new(Mutex::new(ProgressGate::new(
+                Verbosity::from_env(),
+                progress_flush_interval(),
+            ))),
         }
     }
 
@@ -429,6 +619,53 @@ impl MorphzBridge {
                         session_id,
                         sequence,
                     }),
+                    "chat/progress" => {
+                        let text = event
+                            .payload
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let progress = ProgressEvent {
+                            user_id: user_id.clone(),
+                            session_id,
+                            sequence,
+                            text,
+                            kind: event
+                                .payload
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            thread_id: event
+                                .payload
+                                .get("thread_id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            terminal: event
+                                .payload
+                                .get("terminal")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        };
+                        let gated = {
+                            let mut gate = self.progress.lock().await;
+                            gate.gate(progress, Instant::now())
+                        };
+                        if let Some(progress) = gated {
+                            deliveries.push(BridgeDelivery::Progress {
+                                user_id: progress.user_id,
+                                session_id: progress.session_id,
+                                sequence: progress.sequence,
+                                text: progress.text,
+                                kind: progress.kind,
+                                thread_id: progress.thread_id,
+                                terminal: progress.terminal,
+                            });
+                        }
+                    }
                     "chat/runtime_error" => {
                         let error = event
                             .payload
@@ -464,6 +701,23 @@ impl MorphzBridge {
             }
         }
 
+        // Flush progress batches whose aggregation window has elapsed.
+        let flushed = {
+            let mut gate = self.progress.lock().await;
+            gate.flush_due(Instant::now())
+        };
+        for progress in flushed {
+            deliveries.push(BridgeDelivery::Progress {
+                user_id: progress.user_id,
+                session_id: progress.session_id,
+                sequence: progress.sequence,
+                text: progress.text,
+                kind: progress.kind,
+                thread_id: progress.thread_id,
+                terminal: progress.terminal,
+            });
+        }
+
         Ok(deliveries)
     }
 
@@ -489,7 +743,11 @@ impl MorphzBridge {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_state_file, extract_attachments, restore_session_entry, SessionEntry};
+    use super::{
+        account_state_file, extract_attachments, restore_session_entry, ProgressEvent,
+        ProgressGate, SessionEntry, Verbosity,
+    };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn extracts_file_markers_and_keeps_text() {
@@ -552,5 +810,89 @@ mod tests {
         assert_eq!(entry.polled, 0);
         let restored = restore_session_entry(entry);
         assert_eq!(restored.polled, 27972);
+    }
+
+    fn progress(user: &str, thread: &str, seq: i64, text: &str, terminal: bool) -> ProgressEvent {
+        ProgressEvent {
+            user_id: user.into(),
+            session_id: "s1".into(),
+            sequence: seq,
+            text: text.into(),
+            kind: None,
+            thread_id: Some(thread.into()),
+            terminal,
+        }
+    }
+
+    #[test]
+    fn quiet_drops_intermediate_and_passes_terminal() {
+        let mut gate = ProgressGate::new(Verbosity::Quiet, Duration::from_secs(15));
+        let now = Instant::now();
+        assert!(gate
+            .gate(progress("u", "t1", 1, "working", false), now)
+            .is_none());
+        let out = gate
+            .gate(progress("u", "t1", 2, "done", true), now)
+            .unwrap();
+        assert!(out.terminal);
+        assert_eq!(out.text, "done");
+        assert_eq!(out.sequence, 2);
+    }
+
+    #[test]
+    fn normal_first_immediate_then_batches() {
+        let mut gate = ProgressGate::new(Verbosity::Normal, Duration::from_secs(15));
+        let now = Instant::now();
+        let first = gate
+            .gate(progress("u", "t1", 1, "spawned", false), now)
+            .unwrap();
+        assert_eq!(first.text, "spawned");
+        assert!(gate
+            .gate(progress("u", "t1", 2, "step a", false), now)
+            .is_none());
+        assert!(gate
+            .gate(progress("u", "t1", 3, "step b", false), now)
+            .is_none());
+        assert!(gate.flush_due(now + Duration::from_secs(5)).is_empty());
+        let flushed = gate.flush_due(now + Duration::from_secs(16));
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].text, "step a\nstep b");
+        assert_eq!(flushed[0].sequence, 3);
+        assert!(!flushed[0].terminal);
+        // After a flush the buffer restarts, so the next batch gets a fresh window.
+        assert!(gate
+            .gate(progress("u", "t1", 4, "step c", false), now)
+            .is_none());
+        let flushed = gate.flush_due(now + Duration::from_secs(40));
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].text, "step c");
+    }
+
+    #[test]
+    fn normal_terminal_merges_buffer_and_resets_thread() {
+        let mut gate = ProgressGate::new(Verbosity::Normal, Duration::from_secs(15));
+        let now = Instant::now();
+        gate.gate(progress("u", "t1", 1, "spawned", false), now);
+        gate.gate(progress("u", "t1", 2, "step a", false), now);
+        let out = gate
+            .gate(progress("u", "t1", 3, "finished", true), now)
+            .unwrap();
+        assert!(out.terminal);
+        assert_eq!(out.text, "step a\nfinished");
+        assert_eq!(out.sequence, 3);
+        assert!(gate.flush_due(now + Duration::from_secs(60)).is_empty());
+        // A later thread reusing the key starts over with an immediate first message.
+        let out = gate
+            .gate(progress("u", "t1", 4, "spawned again", false), now)
+            .unwrap();
+        assert_eq!(out.text, "spawned again");
+    }
+
+    #[test]
+    fn verbose_passes_everything_through() {
+        let mut gate = ProgressGate::new(Verbosity::Verbose, Duration::from_secs(15));
+        let now = Instant::now();
+        assert!(gate.gate(progress("u", "t1", 1, "a", false), now).is_some());
+        assert!(gate.gate(progress("u", "t1", 2, "b", false), now).is_some());
     }
 }

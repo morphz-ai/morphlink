@@ -627,7 +627,8 @@ async fn deliver_to_telegram(
     let user_id = match &delivery {
         BridgeDelivery::Reply { user_id, .. }
         | BridgeDelivery::NoReply { user_id, .. }
-        | BridgeDelivery::RuntimeError { user_id, .. } => user_id.clone(),
+        | BridgeDelivery::RuntimeError { user_id, .. }
+        | BridgeDelivery::Progress { user_id, .. } => user_id.clone(),
     };
 
     let chat_id = {
@@ -680,6 +681,23 @@ async fn deliver_to_telegram(
             )
             .await
             .is_ok()
+        }
+        BridgeDelivery::Progress { user_id, text, .. } => {
+            let mut ok = true;
+            for chunk in safe_split_text(&text, 3500) {
+                match send_text(client, bot_token, chat_id, &chunk).await {
+                    Ok(()) => println!(
+                        "[telegram-delivered] account={account_id} user={user_id} progress={chunk}"
+                    ),
+                    Err(e) => {
+                        error!(
+                            "telegram progress send error for account {account_id} user {user_id}: {e}"
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            ok
         }
     }
 }
