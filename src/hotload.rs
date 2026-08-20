@@ -10,23 +10,31 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// How often credential directories are re-scanned.
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Cheap change detector for a credential file.
+/// Cheap change detector for a credential file, based on content only.
+///
+/// mtime is deliberately NOT part of the fingerprint: a channel task rewrites
+/// its own credential file at startup to refresh bot_id/username, and an
+/// mtime-based fingerprint would read that identical-content write as a
+/// re-login and restart the account every scan interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fingerprint {
-    modified: Option<SystemTime>,
     len: u64,
+    hash: u64,
 }
 
 fn fingerprint(path: &Path) -> Fingerprint {
-    let meta = std::fs::metadata(path).ok();
+    use std::hash::{Hash, Hasher};
+    let data = std::fs::read(path).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
     Fingerprint {
-        modified: meta.as_ref().and_then(|m| m.modified().ok()),
-        len: meta.map(|m| m.len()).unwrap_or(0),
+        len: data.len() as u64,
+        hash: hasher.finish(),
     }
 }
 
@@ -133,10 +141,31 @@ mod tests {
     use super::*;
 
     fn fp(len: u64) -> Fingerprint {
-        Fingerprint {
-            modified: None,
-            len,
-        }
+        Fingerprint { len, hash: 0 }
+    }
+
+    #[test]
+    fn fingerprint_depends_on_content_not_write_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "morphlink_hotload_fp_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials_1.json");
+
+        std::fs::write(&path, "{}").unwrap();
+        let first = fingerprint(&path);
+        // A startup refresh writes identical content; this must NOT look like a change.
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(first, fingerprint(&path));
+
+        std::fs::write(&path, "{\"a\":1}").unwrap();
+        assert_ne!(first, fingerprint(&path));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
