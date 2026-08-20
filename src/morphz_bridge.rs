@@ -169,18 +169,34 @@ struct ProgressEvent {
 }
 
 /// Decides which progress events reach the user, keyed by (user, thread-or-session).
-/// The first update of a thread is replaced by a fixed execution-thread
-/// announcement (its original text is dropped) and the terminal update closes
-/// it; both always go out. What happens in between is the user's
-/// `ProgressLevel`. Nothing is buffered, so nothing is delayed.
+/// The first update of a thread announces the background task (fixed prefix +
+/// one line of the original text) and the terminal update closes it; both
+/// always go out. What happens in between is the user's `ProgressLevel`.
+/// Nothing is buffered, so nothing is delayed.
 #[derive(Default)]
 struct ProgressGate {
     /// Keys whose announcement already went out.
     seen: HashSet<String>,
 }
 
-/// The fixed text sent when a thread's first progress update arrives.
-const THREAD_ANNOUNCEMENT: &str = "⏳ 已启动执行线程，处理中…";
+/// The fixed prefix sent when a thread's first progress update arrives,
+/// followed by one line of the original text so the announcement still says
+/// what the thread is doing. Later updates of a thread whose first update
+/// never arrived are not announced.
+const THREAD_ANNOUNCEMENT: &str = "⏳ 已启动后台任务：";
+
+/// The first line of an update, truncated so the announcement stays one short
+/// message on a chat channel.
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    const MAX: usize = 80;
+    if line.chars().count() <= MAX {
+        line.to_string()
+    } else {
+        let cut: String = line.chars().take(MAX).collect();
+        format!("{cut}…")
+    }
+}
 
 impl ProgressGate {
     fn key_of(ev: &ProgressEvent) -> String {
@@ -198,11 +214,12 @@ impl ProgressGate {
             self.seen.remove(&key);
             return Some(ev);
         }
-        // The first update of a thread announces the execution thread with a
-        // fixed text; the original first message is dropped.
+        // The first update of a thread announces the background task with a
+        // fixed prefix plus one line of its original text. If that first
+        // update never arrived, later updates are not announced either.
         if self.seen.insert(key) {
             return Some(ProgressEvent {
-                text: THREAD_ANNOUNCEMENT.to_string(),
+                text: format!("{}{}", THREAD_ANNOUNCEMENT, first_line(&ev.text)),
                 ..ev
             });
         }
@@ -882,9 +899,14 @@ mod tests {
         let mut gate = ProgressGate::default();
         let level = ProgressLevel::Notify;
         let first = gate
-            .gate(progress("u", "t1", 1, "spawned", false), level)
+            .gate(
+                progress("u", "t1", 1, "spawned, looking into it", false),
+                level,
+            )
             .unwrap();
-        assert_eq!(first.text, THREAD_ANNOUNCEMENT);
+        assert_eq!(first.text, "⏳ 已启动后台任务：spawned, looking into it");
+        // Later updates stay quiet, and a thread whose first update never
+        // arrived is never announced mid-way.
         assert!(gate
             .gate(progress("u", "t1", 2, "step a", false), level)
             .is_none());
@@ -898,7 +920,20 @@ mod tests {
         let out = gate
             .gate(progress("u", "t1", 4, "spawned again", false), level)
             .unwrap();
-        assert_eq!(out.text, THREAD_ANNOUNCEMENT);
+        assert_eq!(out.text, "⏳ 已启动后台任务：spawned again");
+    }
+
+    #[test]
+    fn announcement_keeps_only_the_first_line_and_truncates() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Notify;
+        let long = format!("{}\nsecond line", "很".repeat(120));
+        let out = gate
+            .gate(progress("u", "t1", 1, &long, false), level)
+            .unwrap();
+        assert!(out.text.starts_with(THREAD_ANNOUNCEMENT));
+        assert!(!out.text.contains("second line"));
+        assert!(out.text.chars().count() < 110, "{}", out.text);
     }
 
     #[test]
