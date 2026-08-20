@@ -14,7 +14,8 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
-use wechatbot::{BotOptions, IncomingMessage, SendContent, WeChatBot};
+use wechatbot::protocol::{build_text_message, ILinkClient};
+use wechatbot::{BotOptions, Credentials, IncomingMessage, SendContent, WeChatBot};
 
 use crate::morphz_bridge::{self, BridgeDelivery, MessageAttachment, MorphzBridge};
 
@@ -84,6 +85,9 @@ pub async fn run_account(
     let wechat_account_id = creds.user_id.clone();
     println!("✅ [{}] WeChat connected as {}!", name, wechat_account_id);
 
+    let tokens = ContextTokenStore::load(&wechat_account_id);
+    let sender = DirectSender::new(&creds);
+
     let (tx, mut rx) = mpsc::channel::<IncomingMessage>(100);
 
     let name_for_closure = name.clone();
@@ -111,6 +115,8 @@ pub async fn run_account(
     let bridge_for_delivery = bridge.clone();
     let account_for_delivery = wechat_account_id.clone();
     let typing_for_delivery = typing_ctrl.clone();
+    let tokens_for_delivery = tokens.clone();
+    let sender_for_delivery = sender.clone();
     tokio::spawn(async move {
         loop {
             match bridge_for_delivery.poll_deliveries().await {
@@ -122,6 +128,8 @@ pub async fn run_account(
                             &account_for_delivery,
                             delivery,
                             &typing_for_delivery,
+                            &tokens_for_delivery,
+                            &sender_for_delivery,
                         )
                         .await
                         {
@@ -145,8 +153,13 @@ pub async fn run_account(
     // short HTTP acceptance response. Never wait for model execution here.
     let bot_for_submit = bot.clone();
     let typing_for_submit = typing_ctrl.clone();
+    let tokens_for_submit = tokens.clone();
+    let sender_for_submit = sender.clone();
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
+            tokens_for_submit
+                .remember(&msg.user_id, msg.context_token())
+                .await;
             typing_for_submit.start_typing(&msg.user_id).await;
 
             // Download any media attachments (images, files, videos, voices)
@@ -249,9 +262,14 @@ pub async fn run_account(
                 Err(e) => {
                     error!("morphz submit error for {}: {}", msg.user_id, e);
                     typing_for_submit.stop_typing(&msg.user_id).await;
-                    let _ = bot_for_submit
-                        .send(&msg.user_id, &format!("消息提交失败：{}", e))
-                        .await;
+                    let _ = send_text(
+                        &bot_for_submit,
+                        &tokens_for_submit,
+                        &sender_for_submit,
+                        &msg.user_id,
+                        &format!("消息提交失败：{}", e),
+                    )
+                    .await;
                 }
             }
         }
@@ -273,13 +291,15 @@ async fn deliver_to_wechat(
     wechat_account_id: &str,
     delivery: BridgeDelivery,
     typing_ctrl: &TypingController,
+    tokens: &ContextTokenStore,
+    sender: &DirectSender,
 ) -> bool {
     // Progress is plain restrained text on WeChat and must not stop the typing
     // indicator, so it returns before the terminal-delivery path.
     if let BridgeDelivery::Progress { user_id, text, .. } = &delivery {
         let mut ok = true;
         for chunk in safe_split_text(text, 3500) {
-            match bot.send(user_id, &chunk).await {
+            match send_text(bot, tokens, sender, user_id, &chunk).await {
                 Ok(_) => println!(
                     "[wechat-delivered] account={} user={} progress={}",
                     wechat_account_id, user_id, chunk
@@ -316,7 +336,7 @@ async fn deliver_to_wechat(
                     let mut retries = 3;
                     let mut sent = false;
                     while retries > 0 {
-                        match bot.send(&user_id, &chunk).await {
+                        match send_text(bot, tokens, sender, &user_id, &chunk).await {
                             Ok(_) => {
                                 println!(
                                     "[wechat-delivered] account={} user={} text={}",
@@ -376,9 +396,15 @@ async fn deliver_to_wechat(
         }
         BridgeDelivery::RuntimeError { user_id, error, .. } => {
             error!("Morphz runtime error for {}: {}", user_id, error);
-            bot.send(&user_id, &format!("Runtime 处理消息时发生错误：{}", error))
-                .await
-                .is_ok()
+            send_text(
+                bot,
+                tokens,
+                sender,
+                &user_id,
+                &format!("Runtime 处理消息时发生错误：{}", error),
+            )
+            .await
+            .is_ok()
         }
         BridgeDelivery::Progress { .. } => {
             unreachable!("progress deliveries return before the terminal match")
@@ -437,6 +463,122 @@ pub fn list_accounts() -> Vec<PathBuf> {
 /// Read user_id from a credential file (best-effort).
 pub async fn read_user_id(path: &PathBuf) -> Option<String> {
     crate::paths::peek_user_id(path)
+}
+
+/// Disk mirror of the WeChat `context_token` of every user of one account.
+///
+/// The SDK keeps reply tokens in memory only and fills that cache exclusively
+/// from inbound messages, so after a restart `WeChatBot::send` fails locally
+/// with `NoContext` until the user talks again. Mirroring the tokens lets
+/// MorphLink send through [`DirectSender`] in that window.
+#[derive(Clone)]
+struct ContextTokenStore {
+    path: PathBuf,
+    tokens: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl ContextTokenStore {
+    fn load(account_id: &str) -> Self {
+        Self::at(crate::paths::wechat_context_token_file(account_id))
+    }
+
+    fn at(path: PathBuf) -> Self {
+        let tokens = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|data| serde_json::from_str::<HashMap<String, String>>(&data).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            tokens: Arc::new(Mutex::new(tokens)),
+        }
+    }
+
+    async fn remember(&self, user_id: &str, context_token: &str) {
+        if context_token.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut tokens = self.tokens.lock().await;
+            if tokens.get(user_id).map(String::as_str) == Some(context_token) {
+                return;
+            }
+            tokens.insert(user_id.to_string(), context_token.to_string());
+            tokens.clone()
+        };
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match serde_json::to_string(&snapshot) {
+            Ok(data) => {
+                if let Err(e) = std::fs::write(&self.path, data) {
+                    warn!("failed to persist wechat context tokens: {}", e);
+                }
+            }
+            Err(e) => warn!("failed to encode wechat context tokens: {}", e),
+        }
+    }
+
+    async fn get(&self, user_id: &str) -> Option<String> {
+        self.tokens.lock().await.get(user_id).cloned()
+    }
+}
+
+/// Sends text straight through the iLink API with a mirrored `context_token`,
+/// bypassing the SDK's in-memory cache.
+#[derive(Clone)]
+struct DirectSender {
+    client: Arc<ILinkClient>,
+    base_url: String,
+    token: String,
+}
+
+impl DirectSender {
+    fn new(creds: &Credentials) -> Self {
+        Self {
+            client: Arc::new(ILinkClient::new()),
+            base_url: creds.base_url.clone(),
+            token: creds.token.clone(),
+        }
+    }
+
+    async fn send(&self, user_id: &str, context_token: &str, text: &str) -> Result<()> {
+        let msg = build_text_message(user_id, context_token, text);
+        self.client
+            .send_message(&self.base_url, &self.token, &msg)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Send text to a user, falling back to the mirrored `context_token` when the
+/// SDK's own cache cannot serve the send (typically right after a restart).
+async fn send_text(
+    bot: &WeChatBot,
+    tokens: &ContextTokenStore,
+    sender: &DirectSender,
+    user_id: &str,
+    text: &str,
+) -> Result<()> {
+    let error = match bot.send(user_id, text).await {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let Some(context_token) = tokens.get(user_id).await else {
+        return Err(error.into());
+    };
+    match sender.send(user_id, &context_token, text).await {
+        Ok(()) => {
+            info!("sent to {} with the mirrored context_token", user_id);
+            Ok(())
+        }
+        Err(fallback) => {
+            warn!(
+                "mirrored context_token send failed for {}: {}",
+                user_id, fallback
+            );
+            Err(error.into())
+        }
+    }
 }
 
 /// Active typing heartbeats per user to maintain the WeChat "typing..." indicator
@@ -511,7 +653,7 @@ impl TypingController {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_split_text;
+    use super::{safe_split_text, ContextTokenStore};
 
     #[test]
     fn splits_on_utf8_boundaries() {
@@ -520,6 +662,23 @@ mod tests {
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|c| c.len() <= 3500));
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[tokio::test]
+    async fn mirrored_context_tokens_survive_a_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "morphlink-context-tokens-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let store = ContextTokenStore::at(path.clone());
+        store.remember("user-a", "ctx-1").await;
+        store.remember("user-a", "").await;
+
+        let reloaded = ContextTokenStore::at(path.clone());
+        assert_eq!(reloaded.get("user-a").await.as_deref(), Some("ctx-1"));
+        assert!(reloaded.get("user-b").await.is_none());
+
+        let _ = std::fs::remove_file(&path);
     }
 }
 

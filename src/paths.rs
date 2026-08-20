@@ -167,6 +167,19 @@ pub fn account_state_file(channel: &str, account_id: &str) -> PathBuf {
     new_path
 }
 
+/// Per-account mirror of the WeChat `context_token` of every user.
+///
+/// The SDK caches reply tokens in memory only and fills that cache exclusively
+/// from inbound messages, so a restarted process cannot send anything until the
+/// user talks again. MorphLink mirrors them next to the session cursor.
+pub fn wechat_context_token_file(account_id: &str) -> PathBuf {
+    let safe = sanitize_account_id(account_id);
+    morphlink_home()
+        .join("sessions")
+        .join("wechat")
+        .join(format!("{safe}.context-tokens.json"))
+}
+
 pub fn credential_files_in(dir: &Path) -> Vec<PathBuf> {
     let mut accounts = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
