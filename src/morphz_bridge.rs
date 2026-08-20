@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -20,9 +19,9 @@ pub struct MorphzBridge {
     channel: String,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     sessions_file: PathBuf,
-    /// Batching/verbosity gate for `chat/progress` events. The Runtime emits
-    /// the complete progress stream; how much of it reaches the channel user,
-    /// and how often, is decided here at the delivery layer.
+    /// Verbosity gate for `chat/progress` events. The Runtime emits the
+    /// complete progress stream; how much of it reaches the channel user is
+    /// decided here at the delivery layer.
     progress: Arc<Mutex<ProgressGate>>,
 }
 
@@ -86,6 +85,9 @@ struct SessionEntry {
     /// on load it is reset to `cursor`. Missing in old files (serde default 0).
     #[serde(default)]
     polled: i64,
+    /// How much progress this user wants delivered. Missing in old files.
+    #[serde(default)]
+    progress_level: ProgressLevel,
 }
 
 /// Durable restart position is `cursor`. Using a missing/stale `polled`
@@ -107,37 +109,45 @@ pub struct SubmitReceipt {
     pub event_id: Option<String>,
 }
 
-/// How much progress traffic reaches the channel user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verbosity {
-    /// Only terminal progress (completion/failure) is delivered.
-    Quiet,
-    /// The first progress of a thread goes out immediately; later updates are
-    /// aggregated and flushed every `flush_after`.
-    Normal,
-    /// Every progress event is delivered as it arrives.
-    Verbose,
+/// How much progress traffic reaches one channel user. Persisted per user and
+/// switchable at runtime by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProgressLevel {
+    /// Announce that a background thread started, then stay quiet until it
+    /// finishes. Intermediate updates are dropped.
+    #[default]
+    Notify,
+    /// Deliver every progress update as it arrives.
+    Detail,
 }
 
-impl Verbosity {
-    fn from_env() -> Self {
-        match std::env::var("MORPHLINK_PROGRESS_VERBOSITY").as_deref() {
-            Ok("quiet") => Verbosity::Quiet,
-            Ok("verbose") => Verbosity::Verbose,
-            _ => Verbosity::Normal,
-        }
+/// An inbound message that is nothing but an explicit switch command. The whole
+/// message must be the command, so ordinary text is never swallowed.
+fn parse_progress_command(text: &str) -> Option<ProgressLevel> {
+    match text.trim() {
+        "/progress on" => Some(ProgressLevel::Detail),
+        "/progress off" => Some(ProgressLevel::Notify),
+        _ => None,
     }
 }
 
-/// Aggregation window for buffered progress; `MORPHLINK_PROGRESS_FLUSH_SECS`
-/// overrides the 15s default.
-fn progress_flush_interval() -> Duration {
-    std::env::var("MORPHLINK_PROGRESS_FLUSH_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(15))
+/// Strip a `[progress:on|off]` control marker from reply text. Natural-language
+/// requests are understood by the Agent, which emits this marker; MorphLink only
+/// applies it, the same way `[file:...]` attachments work.
+fn extract_progress_marker(text: &str) -> (String, Option<ProgressLevel>) {
+    for (marker, level) in [
+        ("[progress:on]", ProgressLevel::Detail),
+        ("[progress:off]", ProgressLevel::Notify),
+    ] {
+        if let Some(start) = text.find(marker) {
+            let mut cleaned = String::with_capacity(text.len());
+            cleaned.push_str(&text[..start]);
+            cleaned.push_str(&text[start + marker.len()..]);
+            return (cleaned.trim().to_string(), Some(level));
+        }
+    }
+    (text.to_string(), None)
 }
 
 /// One `chat/progress` event inside the gating pipeline.
@@ -152,51 +162,17 @@ struct ProgressEvent {
     terminal: bool,
 }
 
-/// Buffered updates of one (user, thread) awaiting the next flush.
-struct ProgressBuffer {
-    user_id: String,
-    session_id: String,
-    thread_id: Option<String>,
-    kind: Option<String>,
-    texts: Vec<String>,
-    max_sequence: i64,
-    since: Instant,
-}
-
-impl ProgressBuffer {
-    fn into_event(self, terminal: bool) -> ProgressEvent {
-        ProgressEvent {
-            user_id: self.user_id,
-            session_id: self.session_id,
-            sequence: self.max_sequence,
-            text: self.texts.join("\n"),
-            kind: self.kind,
-            thread_id: self.thread_id,
-            terminal,
-        }
-    }
-}
-
-/// Decides which progress events are delivered immediately and which are
-/// aggregated into a delayed batch. Keyed by (user, thread-or-session).
+/// Decides which progress events reach the user, keyed by (user, thread-or-session).
+/// The first update of a thread is its background-task announcement and the
+/// terminal update closes it; both always go out. What happens in between is the
+/// user's `ProgressLevel`. Nothing is buffered, so nothing is delayed.
+#[derive(Default)]
 struct ProgressGate {
-    verbosity: Verbosity,
-    flush_after: Duration,
-    /// Keys whose first progress already went out.
+    /// Keys whose announcement already went out.
     seen: HashSet<String>,
-    buffers: HashMap<String, ProgressBuffer>,
 }
 
 impl ProgressGate {
-    fn new(verbosity: Verbosity, flush_after: Duration) -> Self {
-        Self {
-            verbosity,
-            flush_after,
-            seen: HashSet::new(),
-            buffers: HashMap::new(),
-        }
-    }
-
     fn key_of(ev: &ProgressEvent) -> String {
         format!(
             "{}:{}",
@@ -206,67 +182,20 @@ impl ProgressGate {
     }
 
     /// Gate one incoming progress event; `Some` means deliver it now.
-    fn gate(&mut self, ev: ProgressEvent, now: Instant) -> Option<ProgressEvent> {
+    fn gate(&mut self, ev: ProgressEvent, level: ProgressLevel) -> Option<ProgressEvent> {
         let key = Self::key_of(&ev);
-        match self.verbosity {
-            Verbosity::Verbose => Some(ev),
-            Verbosity::Quiet => {
-                if ev.terminal {
-                    self.seen.remove(&key);
-                    Some(ev)
-                } else {
-                    None
-                }
-            }
-            Verbosity::Normal => {
-                if ev.terminal {
-                    self.seen.remove(&key);
-                    if let Some(mut buf) = self.buffers.remove(&key) {
-                        buf.texts.push(ev.text);
-                        buf.max_sequence = buf.max_sequence.max(ev.sequence);
-                        if ev.kind.is_some() {
-                            buf.kind = ev.kind;
-                        }
-                        return Some(buf.into_event(true));
-                    }
-                    return Some(ev);
-                }
-                // First progress of a thread is the spawn notification: immediate.
-                if self.seen.insert(key.clone()) {
-                    return Some(ev);
-                }
-                let buf = self.buffers.entry(key).or_insert_with(|| ProgressBuffer {
-                    user_id: ev.user_id.clone(),
-                    session_id: ev.session_id.clone(),
-                    thread_id: ev.thread_id.clone(),
-                    kind: None,
-                    texts: Vec::new(),
-                    max_sequence: ev.sequence,
-                    since: now,
-                });
-                buf.texts.push(ev.text);
-                buf.max_sequence = buf.max_sequence.max(ev.sequence);
-                if ev.kind.is_some() {
-                    buf.kind = ev.kind;
-                }
-                None
-            }
+        if ev.terminal {
+            self.seen.remove(&key);
+            return Some(ev);
         }
-    }
-
-    /// Pop buffers that have waited at least `flush_after`, as one aggregated
-    /// non-terminal event each.
-    fn flush_due(&mut self, now: Instant) -> Vec<ProgressEvent> {
-        let due: Vec<String> = self
-            .buffers
-            .iter()
-            .filter(|(_, b)| now.duration_since(b.since) >= self.flush_after)
-            .map(|(k, _)| k.clone())
-            .collect();
-        due.into_iter()
-            .filter_map(|k| self.buffers.remove(&k))
-            .map(|b| b.into_event(false))
-            .collect()
+        // The first update of a thread announces the background task.
+        if self.seen.insert(key) {
+            return Some(ev);
+        }
+        match level {
+            ProgressLevel::Notify => None,
+            ProgressLevel::Detail => Some(ev),
+        }
     }
 }
 
@@ -403,10 +332,7 @@ impl MorphzBridge {
             channel: channel.to_string(),
             sessions: Arc::new(Mutex::new(sessions)),
             sessions_file,
-            progress: Arc::new(Mutex::new(ProgressGate::new(
-                Verbosity::from_env(),
-                progress_flush_interval(),
-            ))),
+            progress: Arc::new(Mutex::new(ProgressGate::default())),
         }
     }
 
@@ -481,6 +407,7 @@ impl MorphzBridge {
                 session_id: session.id.clone(),
                 cursor: 0,
                 polled: 0,
+                progress_level: ProgressLevel::default(),
             },
         );
         self.save_sessions().await;
@@ -505,6 +432,9 @@ impl MorphzBridge {
         };
 
         let mut session_id = self.ensure_session(user_id).await?;
+        if let Some(level) = parse_progress_command(text) {
+            self.set_progress_level(user_id, level).await;
+        }
         for attempt in 0..2 {
             let send_url = format!("{}/api/sessions/{}/messages", self.base_url, session_id);
             let resp = self
@@ -610,7 +540,11 @@ impl MorphzBridge {
                             .get("text")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let (text, attachments) = extract_attachments(raw);
+                        let (raw, level) = extract_progress_marker(raw);
+                        if let Some(level) = level {
+                            self.set_progress_level(&user_id, level).await;
+                        }
+                        let (text, attachments) = extract_attachments(&raw);
                         deliveries.push(BridgeDelivery::Reply {
                             user_id: user_id.clone(),
                             session_id,
@@ -657,7 +591,7 @@ impl MorphzBridge {
                         };
                         let gated = {
                             let mut gate = self.progress.lock().await;
-                            gate.gate(progress, Instant::now())
+                            gate.gate(progress, entry.progress_level)
                         };
                         if let Some(progress) = gated {
                             deliveries.push(BridgeDelivery::Progress {
@@ -706,23 +640,6 @@ impl MorphzBridge {
             }
         }
 
-        // Flush progress batches whose aggregation window has elapsed.
-        let flushed = {
-            let mut gate = self.progress.lock().await;
-            gate.flush_due(Instant::now())
-        };
-        for progress in flushed {
-            deliveries.push(BridgeDelivery::Progress {
-                user_id: progress.user_id,
-                session_id: progress.session_id,
-                sequence: progress.sequence,
-                text: progress.text,
-                kind: progress.kind,
-                thread_id: progress.thread_id,
-                terminal: progress.terminal,
-            });
-        }
-
         Ok(deliveries)
     }
 
@@ -740,6 +657,24 @@ impl MorphzBridge {
             if current.session_id == session_id {
                 current.polled = rewound_polled(current.polled, sequence);
             }
+        }
+    }
+
+    /// Switch and persist how much progress one user receives.
+    async fn set_progress_level(&self, user_id: &str, level: ProgressLevel) {
+        let changed = {
+            let mut state = self.sessions.lock().await;
+            match state.get_mut(user_id) {
+                Some(entry) if entry.progress_level != level => {
+                    entry.progress_level = level;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            info!("progress level for {} is now {:?}", user_id, level);
+            self.save_sessions().await;
         }
     }
 
@@ -766,10 +701,10 @@ impl MorphzBridge {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_state_file, extract_attachments, restore_session_entry, rewound_polled,
-        ProgressEvent, ProgressGate, SessionEntry, Verbosity,
+        account_state_file, extract_attachments, extract_progress_marker, parse_progress_command,
+        restore_session_entry, rewound_polled, ProgressEvent, ProgressGate, ProgressLevel,
+        SessionEntry,
     };
-    use std::time::{Duration, Instant};
 
     #[test]
     fn extracts_file_markers_and_keeps_text() {
@@ -812,6 +747,7 @@ mod tests {
             session_id: "s1".into(),
             cursor: 27972,
             polled: 0,
+            progress_level: ProgressLevel::Notify,
         });
         assert_eq!(missing_polled.polled, 27972);
 
@@ -819,6 +755,7 @@ mod tests {
             session_id: "s1".into(),
             cursor: 100,
             polled: 200,
+            progress_level: ProgressLevel::Notify,
         });
         assert_eq!(ahead_of_cursor.polled, 100);
         assert_eq!(ahead_of_cursor.cursor, 100);
@@ -830,6 +767,7 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"s1","cursor":27972}"#).unwrap();
         assert_eq!(entry.cursor, 27972);
         assert_eq!(entry.polled, 0);
+        assert_eq!(entry.progress_level, ProgressLevel::Notify);
         let restored = restore_session_entry(entry);
         assert_eq!(restored.polled, 27972);
     }
@@ -855,74 +793,65 @@ mod tests {
     }
 
     #[test]
-    fn quiet_drops_intermediate_and_passes_terminal() {
-        let mut gate = ProgressGate::new(Verbosity::Quiet, Duration::from_secs(15));
-        let now = Instant::now();
-        assert!(gate
-            .gate(progress("u", "t1", 1, "working", false), now)
-            .is_none());
-        let out = gate
-            .gate(progress("u", "t1", 2, "done", true), now)
-            .unwrap();
-        assert!(out.terminal);
-        assert_eq!(out.text, "done");
-        assert_eq!(out.sequence, 2);
-    }
-
-    #[test]
-    fn normal_first_immediate_then_batches() {
-        let mut gate = ProgressGate::new(Verbosity::Normal, Duration::from_secs(15));
-        let now = Instant::now();
+    fn notify_announces_the_thread_then_stays_quiet_until_terminal() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Notify;
         let first = gate
-            .gate(progress("u", "t1", 1, "spawned", false), now)
+            .gate(progress("u", "t1", 1, "spawned", false), level)
             .unwrap();
         assert_eq!(first.text, "spawned");
         assert!(gate
-            .gate(progress("u", "t1", 2, "step a", false), now)
+            .gate(progress("u", "t1", 2, "step a", false), level)
             .is_none());
-        assert!(gate
-            .gate(progress("u", "t1", 3, "step b", false), now)
-            .is_none());
-        assert!(gate.flush_due(now + Duration::from_secs(5)).is_empty());
-        let flushed = gate.flush_due(now + Duration::from_secs(16));
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].text, "step a\nstep b");
-        assert_eq!(flushed[0].sequence, 3);
-        assert!(!flushed[0].terminal);
-        // After a flush the buffer restarts, so the next batch gets a fresh window.
-        assert!(gate
-            .gate(progress("u", "t1", 4, "step c", false), now)
-            .is_none());
-        let flushed = gate.flush_due(now + Duration::from_secs(40));
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].text, "step c");
-    }
-
-    #[test]
-    fn normal_terminal_merges_buffer_and_resets_thread() {
-        let mut gate = ProgressGate::new(Verbosity::Normal, Duration::from_secs(15));
-        let now = Instant::now();
-        gate.gate(progress("u", "t1", 1, "spawned", false), now);
-        gate.gate(progress("u", "t1", 2, "step a", false), now);
         let out = gate
-            .gate(progress("u", "t1", 3, "finished", true), now)
+            .gate(progress("u", "t1", 3, "finished", true), level)
             .unwrap();
         assert!(out.terminal);
-        assert_eq!(out.text, "step a\nfinished");
+        assert_eq!(out.text, "finished");
         assert_eq!(out.sequence, 3);
-        assert!(gate.flush_due(now + Duration::from_secs(60)).is_empty());
-        // A later thread reusing the key starts over with an immediate first message.
+        // A later thread reusing the key announces itself again.
         let out = gate
-            .gate(progress("u", "t1", 4, "spawned again", false), now)
+            .gate(progress("u", "t1", 4, "spawned again", false), level)
             .unwrap();
         assert_eq!(out.text, "spawned again");
     }
 
     #[test]
-    fn verbose_passes_everything_through() {
-        let mut gate = ProgressGate::new(Verbosity::Verbose, Duration::from_secs(15));
-        let now = Instant::now();
-        assert!(gate.gate(progress("u", "t1", 1, "a", false), now).is_some());
-        assert!(gate.gate(progress("u", "t1", 2, "b", false), now).is_some());
+    fn detail_passes_every_update_through_immediately() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Detail;
+        assert!(gate
+            .gate(progress("u", "t1", 1, "a", false), level)
+            .is_some());
+        assert!(gate
+            .gate(progress("u", "t1", 2, "b", false), level)
+            .is_some());
+        assert!(gate
+            .gate(progress("u", "t1", 3, "c", true), level)
+            .is_some());
+    }
+
+    #[test]
+    fn only_a_whole_message_switches_the_level() {
+        assert_eq!(
+            parse_progress_command(" /progress on "),
+            Some(ProgressLevel::Detail)
+        );
+        assert_eq!(
+            parse_progress_command("/progress off"),
+            Some(ProgressLevel::Notify)
+        );
+        assert_eq!(parse_progress_command("/progress on 是什么意思"), None);
+    }
+
+    #[test]
+    fn reply_marker_is_stripped_and_switches_the_level() {
+        let (text, level) = extract_progress_marker("好，之后发进度给你。[progress:on]");
+        assert_eq!(text, "好，之后发进度给你。");
+        assert_eq!(level, Some(ProgressLevel::Detail));
+
+        let (text, level) = extract_progress_marker("普通回复");
+        assert_eq!(text, "普通回复");
+        assert_eq!(level, None);
     }
 }
