@@ -59,8 +59,12 @@ fn parse_channel(name: &str) -> Result<Channel> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // With RUST_LOG unset, EnvFilter defaults to ERROR only, which silently
+    // discarded every delivery-failure warning in the channels.
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("morphlink=info")),
+        )
         .init();
 
     let cli = Cli::parse();

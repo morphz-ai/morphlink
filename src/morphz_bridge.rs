@@ -96,6 +96,11 @@ fn restore_session_entry(mut entry: SessionEntry) -> SessionEntry {
     entry
 }
 
+/// Fetch watermark to use after a failed send, so the event is fetched again.
+fn rewound_polled(polled: i64, sequence: i64) -> i64 {
+    polled.min(sequence - 1)
+}
+
 /// Receipt returned as soon as Morphz has durably accepted the user message.
 pub struct SubmitReceipt {
     pub client_message_id: String,
@@ -721,6 +726,23 @@ impl MorphzBridge {
         Ok(deliveries)
     }
 
+    /// Un-consume a delivery the channel failed to send.
+    ///
+    /// `polled` advances as soon as an event is fetched, so without this a failed
+    /// send is never retried inside the running process: it is past the fetch
+    /// watermark yet behind the durable `cursor`, and only a restart recovers it.
+    /// Rewinding the watermark below the failed sequence makes the next poll fetch
+    /// it again. Events already acked are still skipped by the `cursor` check, so
+    /// the only replay cost is progress that was buffered after this sequence.
+    pub async fn retry_delivery(&self, user_id: &str, session_id: &str, sequence: i64) {
+        let mut state = self.sessions.lock().await;
+        if let Some(current) = state.get_mut(user_id) {
+            if current.session_id == session_id {
+                current.polled = rewound_polled(current.polled, sequence);
+            }
+        }
+    }
+
     /// Advance and persist the durable cursor after the channel confirms delivery.
     /// Events not acked before a crash are replayed on the next process start.
     pub async fn ack_delivered(&self, user_id: &str, session_id: &str, sequence: i64) {
@@ -744,8 +766,8 @@ impl MorphzBridge {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_state_file, extract_attachments, restore_session_entry, ProgressEvent,
-        ProgressGate, SessionEntry, Verbosity,
+        account_state_file, extract_attachments, restore_session_entry, rewound_polled,
+        ProgressEvent, ProgressGate, SessionEntry, Verbosity,
     };
     use std::time::{Duration, Instant};
 
@@ -810,6 +832,14 @@ mod tests {
         assert_eq!(entry.polled, 0);
         let restored = restore_session_entry(entry);
         assert_eq!(restored.polled, 27972);
+    }
+
+    #[test]
+    fn failed_delivery_rewinds_watermark_below_the_failed_sequence() {
+        // The failed event must be fetched again on the next poll.
+        assert_eq!(rewound_polled(120, 100), 99);
+        // A later failure must not push the watermark forward.
+        assert_eq!(rewound_polled(90, 100), 90);
     }
 
     fn progress(user: &str, thread: &str, seq: i64, text: &str, terminal: bool) -> ProgressEvent {

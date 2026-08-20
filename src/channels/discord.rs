@@ -409,6 +409,10 @@ async fn run_with_creds(
                             bridge_for_delivery
                                 .ack_delivered(&user_id, &session_id, sequence)
                                 .await;
+                        } else {
+                            bridge_for_delivery
+                                .retry_delivery(&user_id, &session_id, sequence)
+                                .await;
                         }
                     }
                 }

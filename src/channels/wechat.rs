@@ -128,6 +128,10 @@ pub async fn run_account(
                             bridge_for_delivery
                                 .ack_delivered(&user_id, &session_id, sequence)
                                 .await;
+                        } else {
+                            bridge_for_delivery
+                                .retry_delivery(&user_id, &session_id, sequence)
+                                .await;
                         }
                     }
                 }
@@ -183,6 +187,12 @@ pub async fn run_account(
                         }
                         Err(e) => warn!("failed to download image {}: {}", i + 1, e),
                     }
+                } else {
+                    warn!(
+                        "image {} has no CDN media reference; it cannot be attached (url={:?})",
+                        i + 1,
+                        img.url
+                    );
                 }
             }
             for file in &msg.files {
@@ -227,13 +237,14 @@ pub async fn run_account(
                 }
             }
 
+            let attachment_count = attachments.len();
             match bridge
                 .submit_message(&msg.user_id, &msg.text, attachments)
                 .await
             {
                 Ok(receipt) => info!(
-                    "submitted {} for {} (event={:?})",
-                    receipt.client_message_id, msg.user_id, receipt.event_id
+                    "submitted {} for {} ({} attachment(s), event={:?})",
+                    receipt.client_message_id, msg.user_id, attachment_count, receipt.event_id
                 ),
                 Err(e) => {
                     error!("morphz submit error for {}: {}", msg.user_id, e);

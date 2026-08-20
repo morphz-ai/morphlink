@@ -1220,6 +1220,10 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
                             deliver_bridge
                                 .ack_delivered(&user_id, &session_id, sequence)
                                 .await;
+                        } else {
+                            deliver_bridge
+                                .retry_delivery(&user_id, &session_id, sequence)
+                                .await;
                         }
                     }
                 }
