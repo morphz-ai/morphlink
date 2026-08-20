@@ -120,6 +120,8 @@ enum ProgressLevel {
     Notify,
     /// Deliver every progress update as it arrives.
     Detail,
+    /// `Detail` plus every tool call and tool result, like the dashboard.
+    Trace,
 }
 
 /// An inbound message that is nothing but an explicit switch command. The whole
@@ -128,17 +130,21 @@ fn parse_progress_command(text: &str) -> Option<ProgressLevel> {
     match text.trim() {
         "/progress on" => Some(ProgressLevel::Detail),
         "/progress off" => Some(ProgressLevel::Notify),
+        "/progress trace" => Some(ProgressLevel::Trace),
         _ => None,
     }
 }
 
-/// Strip a `[progress:on|off]` control marker from reply text. Natural-language
-/// requests are understood by the Agent, which emits this marker; MorphLink only
-/// applies it, the same way `[file:...]` attachments work.
+/// Strip a `[progress:off|on|trace]` control marker from reply text.
+/// Natural-language requests are understood by the Agent, which emits this
+/// marker; MorphLink only applies it, the same way `[file:...]` attachments work.
 fn extract_progress_marker(text: &str) -> (String, Option<ProgressLevel>) {
     for (marker, level) in [
         ("[progress:on]", ProgressLevel::Detail),
+        ("[progress:detail]", ProgressLevel::Detail),
         ("[progress:off]", ProgressLevel::Notify),
+        ("[progress:quiet]", ProgressLevel::Notify),
+        ("[progress:trace]", ProgressLevel::Trace),
     ] {
         if let Some(start) = text.find(marker) {
             let mut cleaned = String::with_capacity(text.len());
@@ -194,9 +200,58 @@ impl ProgressGate {
         }
         match level {
             ProgressLevel::Notify => None,
-            ProgressLevel::Detail => Some(ev),
+            ProgressLevel::Detail | ProgressLevel::Trace => Some(ev),
         }
     }
+}
+
+/// One dashboard-style line for a tool call or a tool result. `None` means the
+/// event carries nothing worth showing.
+fn trace_line(topic: &str, payload: &serde_json::Value) -> Option<String> {
+    match topic {
+        "chat/assistant_call" => {
+            let calls = payload.get("tool_calls").and_then(|v| v.as_array())?;
+            let lines: Vec<String> = calls
+                .iter()
+                .map(|call| {
+                    let function = call.get("function");
+                    let name = function
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    let args = function
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    format!("🔧 {}({})", name, trace_summary(args))
+                })
+                .collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
+        "chat/tool_output" => {
+            let name = payload
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            let status = payload
+                .get("tool_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("done");
+            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("↳ {} {} {}", name, status, trace_summary(text)))
+        }
+        _ => None,
+    }
+}
+
+/// A trace line is a glance at what is running, never the whole payload.
+fn trace_summary(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(160).collect();
+    if flat.chars().count() > 160 {
+        out.push('…');
+    }
+    out
 }
 
 /// A terminal Session event ready to be delivered to the corresponding channel user.
@@ -619,6 +674,28 @@ impl MorphzBridge {
                             error,
                         });
                     }
+                    // Tool traffic is dashboard detail: only the trace level asks
+                    // for it, and it bypasses the gate because it is neither a
+                    // thread announcement nor a terminal update.
+                    topic @ ("chat/assistant_call" | "chat/tool_output")
+                        if entry.progress_level == ProgressLevel::Trace =>
+                    {
+                        if let Some(text) = trace_line(topic, &event.payload) {
+                            deliveries.push(BridgeDelivery::Progress {
+                                user_id: user_id.clone(),
+                                session_id,
+                                sequence,
+                                text,
+                                kind: Some("trace".to_string()),
+                                thread_id: event
+                                    .payload
+                                    .get("thread_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                terminal: false,
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -702,8 +779,8 @@ impl MorphzBridge {
 mod tests {
     use super::{
         account_state_file, extract_attachments, extract_progress_marker, parse_progress_command,
-        restore_session_entry, rewound_polled, ProgressEvent, ProgressGate, ProgressLevel,
-        SessionEntry,
+        restore_session_entry, rewound_polled, trace_line, ProgressEvent, ProgressGate,
+        ProgressLevel, SessionEntry,
     };
 
     #[test]
@@ -853,5 +930,42 @@ mod tests {
         let (text, level) = extract_progress_marker("普通回复");
         assert_eq!(text, "普通回复");
         assert_eq!(level, None);
+
+        let (text, level) = extract_progress_marker("工具调用也发给你。[progress:trace]");
+        assert_eq!(text, "工具调用也发给你。");
+        assert_eq!(level, Some(ProgressLevel::Trace));
+    }
+
+    #[test]
+    fn trace_lines_summarize_tool_calls_and_results() {
+        let call = serde_json::json!({
+            "tool_calls": [{"function": {"name": "exec", "arguments": "{\"command\": \"cargo test\"}"}}]
+        });
+        let line = trace_line("chat/assistant_call", &call).unwrap();
+        assert!(line.contains("exec"), "{line}");
+        assert!(line.contains("cargo test"), "{line}");
+
+        let output = serde_json::json!({
+            "tool_name": "exec",
+            "tool_status": "success",
+            "text": "a".repeat(500),
+        });
+        let line = trace_line("chat/tool_output", &output).unwrap();
+        assert!(line.contains("exec success"), "{line}");
+        assert!(line.chars().count() < 220, "trace line must stay short");
+
+        assert!(trace_line("chat/reply", &serde_json::json!({"text": "hi"})).is_none());
+    }
+
+    #[test]
+    fn trace_still_passes_ordinary_progress_through() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Trace;
+        assert!(gate
+            .gate(progress("u", "t1", 1, "spawned", false), level)
+            .is_some());
+        assert!(gate
+            .gate(progress("u", "t1", 2, "step a", false), level)
+            .is_some());
     }
 }
