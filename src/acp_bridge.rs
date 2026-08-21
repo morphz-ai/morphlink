@@ -428,9 +428,11 @@ impl AcpBridge {
         }
     }
 
-    /// Submit one inbound IM message as an ACP prompt. The announcement,
-    /// progress, and the final reply are delivered later through
-    /// `poll_deliveries`, same as the Morphz backend.
+    /// Submit one inbound IM message as an ACP prompt. Streamed chunks and
+    /// the final reply are delivered later through `poll_deliveries`. Unlike
+    /// the Morphz backend there is no thread announcement: execution threads
+    /// are a Morphz Runtime concept, and ACP agents have no equivalent, so
+    /// the bridge does not invent one.
     pub async fn submit_message(
         &self,
         user_id: &str,
@@ -439,24 +441,6 @@ impl AcpBridge {
     ) -> Result<SubmitReceipt> {
         self.ensure_process().await?;
         let session_id = self.ensure_session(user_id).await?;
-
-        // Announce the background work immediately. The Morphz backend gets
-        // this from the Runtime's first chat/progress event; ACP agents do
-        // not announce themselves, so the bridge emits it here.
-        let sequence = self.next_sequence(user_id).await;
-        self.buffer(
-            user_id,
-            BridgeDelivery::Progress {
-                user_id: user_id.to_string(),
-                session_id: session_id.clone(),
-                sequence,
-                text: "⏳ 已启动执行线程，处理中…".to_string(),
-                kind: Some("announce".to_string()),
-                thread_id: Some(session_id.clone()),
-                terminal: false,
-            },
-        )
-        .await;
 
         // Run the prompt in a task; the streamed text arrives as
         // session/update notifications and is routed into the buffer by
