@@ -17,7 +17,8 @@ use tracing::{error, info, warn};
 use wechatbot::protocol::{build_text_message, ILinkClient};
 use wechatbot::{BotOptions, Credentials, IncomingMessage, SendContent, WeChatBot};
 
-use crate::morphz_bridge::{self, BridgeDelivery, MessageAttachment, MorphzBridge};
+use crate::backend::Backend;
+use crate::morphz_bridge::{self, BridgeDelivery, MessageAttachment};
 
 /// Login a WeChat account by scanning a QR code in the terminal.
 ///
@@ -105,7 +106,7 @@ pub async fn run_account(
     .await;
 
     let bot = Arc::new(bot);
-    let bridge = MorphzBridge::new(&url, &token, timeout, &wechat_account_id, "wechat");
+    let bridge = Backend::for_account(&url, &token, timeout, &wechat_account_id, "wechat")?;
     let typing_ctrl = TypingController::new(bot.clone());
 
     // One authoritative event consumer owns every Morphz Session cursor for this

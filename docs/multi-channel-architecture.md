@@ -51,7 +51,8 @@ MorphLink 当前是微信（wechatbot）到 Morphz 的单通道消息桥。随�
                     └──────────────▲───────────────────────┘
                                    │ submit / poll_deliveries
                     ┌──────────────┴───────────────────────┐
-                    │        MorphzBridge (保留, 通用)      │
+                    │            Backend (enum)             │
+                     │  Morphz(MorphzBridge) │ Acp(AcpBridge)│
                     └──────────────▲───────────────────────┘
                                    │ 统一 Envelope
         ┌──────────┬──────────┬────┴─────┬──────────┬──────────┐
@@ -59,6 +60,18 @@ MorphLink 当前是微信（wechatbot）到 Morphz 的单通道消息桥。随�
         │ Adapter  │ Adapter  │ Adapter  │ Adapter  │ Adapter   │
         └──────────┴──────────┴──────────┴──────────┴──────────┘
 ```
+
+### 3.0 Agent 后端接缝（Backend）
+
+`Backend` 是 Agent 后端接缝（`src/backend.rs`）：通道只面对
+`submit_message / poll_deliveries / ack_delivered / retry_delivery` 四个操作，
+桥的另一头可以是 Morphz HTTP 网关（默认，保留原有投递语义），也可以是
+ACP stdio 进程（codex / claude code 等，`src/acp_bridge.rs`）。
+`Backend::for_account` 按账号构造：设置环境变量 `MORPHLINK_ACP_AGENT` 为一个
+spawn 命令（如 `npx -y @agentclientprotocol/codex-acp`）即把所有账号切到该 ACP
+agent；不设则行为与之前完全一致。ACP 模式下 agent 的 fs/terminal 权限请求默认
+拒绝（回 JSON-RPC error），`ack_delivered` 无账本可做空操作，`retry_delivery`
+只能回退内存缓冲。
 
 ### 3.1 Channel 抽象
 
@@ -130,7 +143,7 @@ Session 状态文件按 `(channel_kind, account_id)` 两级隔离。这是对现
 `main.rs` 瘦身为 channel registry + 配置驱动：
 
 - 每个启用的通道起一个独立 tokio task；
-- 所有通道共享同一个 `MorphzBridge` 客户端（内部已有 per-session 锁与 cursor 状态）；
+- 所有通道通过 `Backend` 接缝连接 Agent 后端；Morphz 模式下各账号持有自己的 `MorphzBridge` 客户端（内部已有 per-session 锁与 cursor 状态）；
 - 单通道崩溃/掉线不影响其他通道；重连策略由各 Adapter 自行实现。
 
 ## 4. 能力差异与降级策略

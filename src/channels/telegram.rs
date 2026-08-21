@@ -24,7 +24,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, MorphzBridge};
+use crate::backend::Backend;
+use crate::morphz_bridge::{BridgeDelivery, MessageAttachment};
 
 const CHANNEL: &str = "telegram";
 const PRINCIPAL_SUFFIX: &str = "@im.telegram";
@@ -532,7 +533,7 @@ async fn run_with_creds(
     };
     println!("✅ [telegram] connected as {who}!");
 
-    let bridge = MorphzBridge::new(&url, &token, timeout, &account_id, CHANNEL);
+    let bridge = Backend::for_account(&url, &token, timeout, &account_id, CHANNEL)?;
     let routes: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
     let bot_token = creds.bot_token.clone();
 

@@ -41,7 +41,8 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, MorphzBridge};
+use crate::backend::Backend;
+use crate::morphz_bridge::{BridgeDelivery, MessageAttachment};
 
 const CHANNEL: &str = "dingtalk";
 const PRINCIPAL_SUFFIX: &str = "@im.dingtalk";
@@ -1184,7 +1185,7 @@ pub async fn run(url: String, token: String, timeout: u64) -> Result<()> {
 
 async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u64) -> Result<()> {
     let account_id = creds.client_id.clone();
-    let bridge = MorphzBridge::new(&url, &token, timeout, &account_id, CHANNEL);
+    let bridge = Backend::for_account(&url, &token, timeout, &account_id, CHANNEL)?;
     let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::new(Mutex::new(HashMap::new()));
     let pending_cards: PendingCards = Arc::new(Mutex::new(HashMap::new()));
     let progress_cards: ProgressCards = Arc::new(Mutex::new(HashMap::new()));
@@ -1268,7 +1269,7 @@ async fn ws_once(
     client: &reqwest::Client,
     creds: &AppCreds,
     token_cache: &Arc<Mutex<Option<TokenCache>>>,
-    bridge: &MorphzBridge,
+    bridge: &Backend,
     routes: &Arc<Mutex<HashMap<String, Route>>>,
     pending_cards: &PendingCards,
 ) -> Result<()> {

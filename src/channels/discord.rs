@@ -23,7 +23,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, MorphzBridge};
+use crate::backend::Backend;
+use crate::morphz_bridge::{BridgeDelivery, MessageAttachment};
 
 const CHANNEL: &str = "discord";
 const PRINCIPAL_SUFFIX: &str = "@im.discord";
@@ -382,7 +383,7 @@ async fn run_with_creds(
     };
     println!("✅ [discord] connected as {who}!");
 
-    let bridge = MorphzBridge::new(&url, &token, timeout, &account_id, CHANNEL);
+    let bridge = Backend::for_account(&url, &token, timeout, &account_id, CHANNEL)?;
     let routes: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let bot_token = creds.bot_token.clone();
 
@@ -450,7 +451,7 @@ type WsWrite = Arc<
 async fn gateway_session(
     client: &reqwest::Client,
     bot_token: &str,
-    bridge: &MorphzBridge,
+    bridge: &Backend,
     routes: &Arc<Mutex<HashMap<String, String>>>,
 ) -> Result<()> {
     let (ws, _) = tokio_tungstenite::connect_async(GATEWAY_URL)

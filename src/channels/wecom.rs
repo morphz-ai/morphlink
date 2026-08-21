@@ -37,7 +37,8 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{error, info, warn};
 use wecom_aibot_rust_sdk::{generate_req_id, WSClient, WSClientOptions, WsFrame};
 
-use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, MorphzBridge};
+use crate::backend::Backend;
+use crate::morphz_bridge::{BridgeDelivery, MessageAttachment};
 
 const CHANNEL: &str = "wecom";
 const PRINCIPAL_SUFFIX: &str = "@im.wecom";
@@ -830,7 +831,7 @@ async fn run_with_creds(creds: BotCreds, url: String, token: String, timeout: u6
         .map_err(|e| anyhow!("wecom connect failed: {e}"))?;
     println!("✅ [wecom] connected as {}!", preview_id(&account_id));
 
-    let bridge = MorphzBridge::new(&url, &token, timeout, &account_id, CHANNEL);
+    let bridge = Backend::for_account(&url, &token, timeout, &account_id, CHANNEL)?;
     let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::new(Mutex::new(HashMap::new()));
     let streams: Arc<Mutex<HashMap<String, StreamTurn>>> = Arc::new(Mutex::new(HashMap::new()));
 

@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, MorphzBridge};
+use crate::backend::Backend;
+use crate::morphz_bridge::{BridgeDelivery, MessageAttachment};
 
 const CHANNEL: &str = "feishu";
 const PRINCIPAL_SUFFIX: &str = "@im.feishu";
@@ -945,7 +946,7 @@ pub async fn run(url: String, token: String, timeout: u64) -> Result<()> {
 
 async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u64) -> Result<()> {
     let account_id = creds.app_id.clone();
-    let bridge = MorphzBridge::new(&url, &token, timeout, &account_id, CHANNEL);
+    let bridge = Backend::for_account(&url, &token, timeout, &account_id, CHANNEL)?;
     let routes: Arc<Mutex<HashMap<String, (String, String)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let client = http_client(Duration::from_secs(60))?;
@@ -1028,7 +1029,7 @@ async fn ws_once(
     client: &reqwest::Client,
     creds: &AppCreds,
     token_cache: &Arc<Mutex<Option<TokenCache>>>,
-    bridge: &MorphzBridge,
+    bridge: &Backend,
     routes: &Arc<Mutex<HashMap<String, (String, String)>>>,
     pending_cards: &PendingCards,
 ) -> Result<()> {

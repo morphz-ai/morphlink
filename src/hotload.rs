@@ -6,6 +6,10 @@
 //! account task is started without restarting the service. A re-login of the
 //! same account identity restarts that account's task (never double-runs it),
 //! and a removed credential file stops the task.
+//!
+//! An account's resolved backend selector (`~/.morphlink/backends.json`, see
+//! `backend.rs`) is mixed into its fingerprint, so editing that file restarts
+//! only the affected account — no service restart needed.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -27,11 +31,15 @@ struct Fingerprint {
     hash: u64,
 }
 
-fn fingerprint(path: &Path) -> Fingerprint {
+/// Fingerprint file content plus an optional extra selector (the account's
+/// resolved backend command). A backends.json change for one account then
+/// reads as a restart-worthy change for that account only.
+fn fingerprint_with(path: &Path, extra: Option<&str>) -> Fingerprint {
     use std::hash::{Hash, Hasher};
     let data = std::fs::read(path).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     data.hash(&mut hasher);
+    extra.hash(&mut hasher);
     Fingerprint {
         len: data.len() as u64,
         hash: hasher.finish(),
@@ -97,13 +105,16 @@ pub async fn watch_accounts<L, IdF, IdFut, RF, RFut>(
 
         let mut seen: HashMap<String, (PathBuf, Fingerprint)> = HashMap::new();
         for path in list() {
-            let fp = fingerprint(&path);
             let Some(id) = identity(path.clone()).await else {
                 continue;
             };
             if skip_id.as_deref() == Some(id.as_str()) {
                 continue;
             }
+            // Include the account's resolved backend selector so a
+            // backends.json edit restarts just this account.
+            let backend = crate::backend::acp_agent_command_for(channel, &id);
+            let fp = fingerprint_with(&path, backend.as_deref());
             seen.insert(id, (path, fp));
         }
 
@@ -157,13 +168,13 @@ mod tests {
         let path = dir.join("credentials_1.json");
 
         std::fs::write(&path, "{}").unwrap();
-        let first = fingerprint(&path);
+        let first = fingerprint_with(&path, None);
         // A startup refresh writes identical content; this must NOT look like a change.
         std::fs::write(&path, "{}").unwrap();
-        assert_eq!(first, fingerprint(&path));
+        assert_eq!(first, fingerprint_with(&path, None));
 
         std::fs::write(&path, "{\"a\":1}").unwrap();
-        assert_ne!(first, fingerprint(&path));
+        assert_ne!(first, fingerprint_with(&path, None));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -208,5 +219,48 @@ mod tests {
         running.insert("a".to_string(), (PathBuf::from("/tmp/a.json"), fp(1)));
         let seen = running.clone();
         assert!(reconcile(&running, &seen).is_empty());
+    }
+
+    #[test]
+    fn fingerprint_includes_extra_selector() {
+        let dir = std::env::temp_dir().join(format!(
+            "morphlink_hotload_extra_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials_1.json");
+        std::fs::write(&path, "{}").unwrap();
+
+        let plain = fingerprint_with(&path, None);
+        let acp = fingerprint_with(&path, Some("npx -y codex-acp"));
+        assert_ne!(plain, acp);
+        assert_eq!(acp, fingerprint_with(&path, Some("npx -y codex-acp")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_selector_change_restarts_only_that_account() {
+        // Same credential file content, but account "a" resolved to a
+        // different backend command → only "a" restarts.
+        let mut running = HashMap::new();
+        running.insert("a".to_string(), (PathBuf::from("/tmp/a.json"), fp(1)));
+        running.insert("b".to_string(), (PathBuf::from("/tmp/b.json"), fp(2)));
+        let mut seen = HashMap::new();
+        seen.insert(
+            "a".to_string(),
+            (
+                PathBuf::from("/tmp/a.json"),
+                Fingerprint { len: 1, hash: 99 },
+            ),
+        );
+        seen.insert("b".to_string(), (PathBuf::from("/tmp/b.json"), fp(2)));
+        assert_eq!(
+            reconcile(&running, &seen),
+            vec![("a".to_string(), Action::Restart)]
+        );
     }
 }
