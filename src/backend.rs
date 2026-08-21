@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::acp_bridge::AcpBridge;
+use crate::acp_bridge::{AcpBridge, PermissionPolicy};
 use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, MorphzBridge, SubmitReceipt};
 
 /// Resolve the ACP spawn command for one account: per-account config first,
@@ -47,9 +47,43 @@ fn parse_backend_config(data: &str, channel: &str, account_id: &str) -> Option<S
     }
 }
 
+/// Resolve the permission policy for one account: the account entry's
+/// `"permissions"` overrides the top-level `"permissions"` in backends.json;
+/// both accept "allow"/"deny" and the default is allow.
+pub(crate) fn acp_permission_policy_for(channel: &str, account_id: &str) -> PermissionPolicy {
+    let path = crate::paths::morphlink_home().join("backends.json");
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return PermissionPolicy::Allow;
+    };
+    parse_permission_policy(&data, channel, account_id)
+}
+
+fn parse_permission_policy(data: &str, channel: &str, account_id: &str) -> PermissionPolicy {
+    let v: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return PermissionPolicy::Allow,
+    };
+    let entry = v.get("accounts").and_then(|accounts| {
+        accounts
+            .get(format!("{channel}/{account_id}"))
+            .or_else(|| accounts.get(account_id))
+    });
+    if let Some(policy) = entry
+        .and_then(|e| e.get("permissions"))
+        .and_then(|p| p.as_str())
+        .and_then(PermissionPolicy::parse)
+    {
+        return policy;
+    }
+    v.get("permissions")
+        .and_then(|p| p.as_str())
+        .and_then(PermissionPolicy::parse)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_backend_config;
+    use super::{parse_backend_config, parse_permission_policy, PermissionPolicy};
 
     #[test]
     fn per_account_entry_selects_acp_only_for_that_account() {
@@ -88,6 +122,37 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn permission_policy_defaults_allow_and_per_account_overrides() {
+        assert_eq!(
+            parse_permission_policy("{}", "wechat", "a"),
+            PermissionPolicy::Allow
+        );
+        assert_eq!(
+            parse_permission_policy("not json", "wechat", "a"),
+            PermissionPolicy::Allow
+        );
+        let global_deny = r#"{"permissions":"deny","accounts":{"wechat/a":{"agent":"cmd","permissions":"allow"}}}"#;
+        assert_eq!(
+            parse_permission_policy(global_deny, "wechat", "a"),
+            PermissionPolicy::Allow
+        );
+        assert_eq!(
+            parse_permission_policy(global_deny, "wechat", "b"),
+            PermissionPolicy::Deny
+        );
+        let channel_wins =
+            r#"{"accounts":{"a":{"permissions":"deny"},"wechat/a":{"permissions":"allow"}}}"#;
+        assert_eq!(
+            parse_permission_policy(channel_wins, "wechat", "a"),
+            PermissionPolicy::Allow
+        );
+        assert_eq!(
+            parse_permission_policy(channel_wins, "discord", "a"),
+            PermissionPolicy::Deny
+        );
+    }
 }
 
 /// Which agent backend serves a channel account.
@@ -110,6 +175,10 @@ impl Backend {
     /// other account stays on Morphz. The global `MORPHLINK_ACP_AGENT` env
     /// remains as a fallback that switches every account. `url`/`token`/
     /// `timeout` are ignored in ACP mode.
+    ///
+    /// Agent permission requests are approved by default; set
+    /// `"permissions": "deny"` per account or at the top level of
+    /// backends.json to cancel them instead.
     pub fn for_account(
         url: &str,
         token: &str,
@@ -120,7 +189,13 @@ impl Backend {
         match acp_agent_command_for(channel, account_id) {
             Some(command) => {
                 let words: Vec<String> = command.split_whitespace().map(str::to_string).collect();
-                Ok(Backend::Acp(AcpBridge::new(&words, account_id, channel)?))
+                let permissions = acp_permission_policy_for(channel, account_id);
+                Ok(Backend::Acp(AcpBridge::new(
+                    &words,
+                    account_id,
+                    channel,
+                    permissions,
+                )?))
             }
             None => Ok(Backend::Morphz(MorphzBridge::new(
                 url, token, timeout, account_id, channel,

@@ -111,10 +111,17 @@ pub async fn watch_accounts<L, IdF, IdFut, RF, RFut>(
             if skip_id.as_deref() == Some(id.as_str()) {
                 continue;
             }
-            // Include the account's resolved backend selector so a
-            // backends.json edit restarts just this account.
+            // Include the account's resolved backend selector (command plus
+            // permission policy) so a backends.json edit restarts just this
+            // account.
             let backend = crate::backend::acp_agent_command_for(channel, &id);
-            let fp = fingerprint_with(&path, backend.as_deref());
+            let selector = backend.map(|cmd| {
+                format!(
+                    "{cmd}\n{:?}",
+                    crate::backend::acp_permission_policy_for(channel, &id)
+                )
+            });
+            let fp = fingerprint_with(&path, selector.as_deref());
             seen.insert(id, (path, fp));
         }
 

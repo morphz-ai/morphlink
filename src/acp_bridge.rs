@@ -11,9 +11,11 @@
 //!   are converted into the same `BridgeDelivery` stream the channels already
 //!   consume (text chunks become progress events, the `final_answer` chunk
 //!   becomes the terminal reply, tool calls become trace lines);
-//! - agent-initiated requests (`session/request_permission`, fs, terminal)
-//!   are answered with a refusal: an IM bridge must not silently grant an
-//!   agent access to the host.
+//! - agent-initiated permission requests (`session/request_permission`) are
+//!   answered per the account's [`PermissionPolicy`] — default `Allow`,
+//!   since pointing an account at an ACP agent is itself the authorization;
+//!   `"permissions": "deny"` in backends.json opts out. fs/terminal methods
+//!   stay unsupported on an IM bridge.
 //!
 //! Wire format: newline-delimited JSON-RPC 2.0 on the child's stdin/stdout.
 
@@ -31,6 +33,26 @@ use tracing::{info, warn};
 
 use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, SubmitReceipt};
 
+/// How the bridge answers agent-initiated `session/request_permission`
+/// requests. `Allow` is the default: the user deliberately pointed this
+/// account at an ACP agent, and a denied coding agent is reduced to chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PermissionPolicy {
+    #[default]
+    Allow,
+    Deny,
+}
+
+impl PermissionPolicy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
 /// One spawned ACP agent child process.
 struct AgentProcess {
     child: Child,
@@ -45,7 +67,7 @@ struct AgentProcess {
 
 impl AgentProcess {
     /// Spawn `program args...` and perform the ACP `initialize` handshake.
-    async fn spawn(program: &str, args: &[String]) -> Result<Self> {
+    async fn spawn(program: &str, args: &[String], permissions: PermissionPolicy) -> Result<Self> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -81,11 +103,11 @@ impl AgentProcess {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
                     if msg.get("method").is_some() {
                         // Agent-initiated request (permission/fs/terminal):
-                        // refuse it on an IM bridge.
-                        let refusal = refusal_for(&msg, id);
+                        // answer per this account's permission policy.
+                        let answer = response_for(&msg, id, permissions);
                         let mut w = stdin_writer.lock().await;
                         if let Err(e) = async {
-                            w.write_all(refusal.to_string().as_bytes()).await?;
+                            w.write_all(answer.to_string().as_bytes()).await?;
                             w.write_all(b"\n").await?;
                             w.flush().await
                         }
@@ -160,20 +182,42 @@ impl AgentProcess {
     }
 }
 
-/// Refusal answer for an agent-initiated JSON-RPC request.
-fn refusal_for(msg: &Value, id: i64) -> Value {
+/// Answer an agent-initiated JSON-RPC request per the permission policy.
+fn response_for(msg: &Value, id: i64, policy: PermissionPolicy) -> Value {
     let method = msg
         .get("method")
         .and_then(|m| m.as_str())
         .unwrap_or("unknown");
-    warn!("refusing agent-initiated ACP request {method} (id {id})");
     if method == "session/request_permission" {
-        json!({"jsonrpc": "2.0", "id": id,
-               "result": {"outcome": {"outcome": "cancelled"}}})
-    } else {
-        json!({"jsonrpc": "2.0", "id": id,
-               "error": {"code": -32601, "message": "not supported on an IM bridge"}})
+        return match policy {
+            PermissionPolicy::Allow => {
+                // ACP agents list permission options; approve by selecting
+                // `allow_once` when offered, otherwise the first option.
+                let option = msg
+                    .pointer("/params/options")
+                    .and_then(|v| v.as_array())
+                    .and_then(|opts| {
+                        opts.iter()
+                            .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("allow_once"))
+                            .or_else(|| opts.first())
+                            .and_then(|o| o.get("optionId").and_then(|v| v.as_str()))
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                info!("allowing agent permission request (id {id}, option {option})");
+                json!({"jsonrpc": "2.0", "id": id,
+                       "result": {"outcome": {"outcome": "selected", "optionId": option}}})
+            }
+            PermissionPolicy::Deny => {
+                warn!("denying agent permission request (id {id})");
+                json!({"jsonrpc": "2.0", "id": id,
+                       "result": {"outcome": {"outcome": "cancelled"}}})
+            }
+        };
     }
+    warn!("refusing unsupported agent-initiated ACP request {method} (id {id})");
+    json!({"jsonrpc": "2.0", "id": id,
+           "error": {"code": -32601, "message": "not supported on an IM bridge"}})
 }
 
 /// Per-user ACP session state. Only the session id is persisted; buffered
@@ -190,6 +234,7 @@ struct AcpSessionEntry {
 pub struct AcpBridge {
     program: String,
     args: Vec<String>,
+    permissions: PermissionPolicy,
     /// One child process for this (channel, account), respawned on demand.
     process: Arc<Mutex<Option<AgentProcess>>>,
     sessions: Arc<Mutex<HashMap<String, AcpSessionEntry>>>,
@@ -202,7 +247,12 @@ pub struct AcpBridge {
 impl AcpBridge {
     /// `agent_command` is the spawn command, e.g. `npx -y
     /// @agentclientprotocol/codex-acp` split into program + args.
-    pub fn new(agent_command: &[String], account_id: &str, channel: &str) -> Result<Self> {
+    pub fn new(
+        agent_command: &[String],
+        account_id: &str,
+        channel: &str,
+        permissions: PermissionPolicy,
+    ) -> Result<Self> {
         let (program, args) = agent_command
             .split_first()
             .ok_or_else(|| anyhow!("empty ACP agent command"))?;
@@ -232,6 +282,7 @@ impl AcpBridge {
         Ok(Self {
             program: program.clone(),
             args: args.to_vec(),
+            permissions,
             process: Arc::new(Mutex::new(None)),
             sessions: Arc::new(Mutex::new(sessions)),
             sessions_file,
@@ -256,7 +307,7 @@ impl AcpBridge {
                 self.program,
                 self.args.join(" ")
             );
-            *slot = Some(AgentProcess::spawn(&self.program, &self.args).await?);
+            *slot = Some(AgentProcess::spawn(&self.program, &self.args, self.permissions).await?);
         }
         Ok(())
     }
@@ -532,17 +583,56 @@ mod tests {
 
     #[test]
     fn empty_agent_command_is_rejected() {
-        assert!(AcpBridge::new(&[], "acct", "wechat").is_err());
+        assert!(AcpBridge::new(&[], "acct", "wechat", PermissionPolicy::Allow).is_err());
     }
 
     #[test]
-    fn permission_requests_are_cancelled_and_others_error() {
-        let permission = refusal_for(&json!({"method": "session/request_permission"}), 7);
+    fn allow_policy_selects_allow_once_option() {
+        let msg = json!({
+            "method": "session/request_permission",
+            "params": {"options": [
+                {"optionId": "reject-1", "kind": "reject_once"},
+                {"optionId": "allow-1", "kind": "allow_once"},
+                {"optionId": "allow-always", "kind": "allow_always"}
+            ]}
+        });
+        let answer = response_for(&msg, 7, PermissionPolicy::Allow);
+        assert_eq!(
+            answer.pointer("/result/outcome/outcome"),
+            Some(&Value::String("selected".to_string()))
+        );
+        assert_eq!(
+            answer.pointer("/result/outcome/optionId"),
+            Some(&Value::String("allow-1".to_string()))
+        );
+        // No options at all still approves with an empty option id.
+        let bare = response_for(
+            &json!({"method": "session/request_permission"}),
+            8,
+            PermissionPolicy::Allow,
+        );
+        assert_eq!(
+            bare.pointer("/result/outcome/outcome"),
+            Some(&Value::String("selected".to_string()))
+        );
+    }
+
+    #[test]
+    fn deny_policy_cancels_and_other_methods_error() {
+        let permission = response_for(
+            &json!({"method": "session/request_permission"}),
+            7,
+            PermissionPolicy::Deny,
+        );
         assert_eq!(
             permission.pointer("/result/outcome/outcome"),
             Some(&Value::String("cancelled".to_string()))
         );
-        let fs = refusal_for(&json!({"method": "fs/read_text_file"}), 8);
+        let fs = response_for(
+            &json!({"method": "fs/read_text_file"}),
+            8,
+            PermissionPolicy::Allow,
+        );
         assert!(fs.get("error").is_some());
     }
 }
