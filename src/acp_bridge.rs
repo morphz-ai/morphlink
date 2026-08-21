@@ -227,6 +227,10 @@ struct AcpSessionEntry {
     acp_session_id: String,
     /// Buffered deliveries not yet handed to `poll_deliveries`.
     buffer: Vec<BridgeDelivery>,
+    /// Whether the live agent process has confirmed this session this run.
+    /// Ids restored from disk start unvalidated: the agent was respawned and
+    /// may not know them until `session/load` succeeds.
+    validated: bool,
 }
 
 /// ACP backend with the same surface channels use on `MorphzBridge`.
@@ -274,6 +278,7 @@ impl AcpBridge {
                         AcpSessionEntry {
                             acp_session_id: acp_sid,
                             buffer: Vec::new(),
+                            validated: false,
                         },
                     );
                 }
@@ -320,9 +325,50 @@ impl AcpBridge {
     }
 
     async fn ensure_session(&self, user_id: &str) -> Result<String> {
-        if let Some(entry) = self.sessions.lock().await.get(user_id) {
-            if !entry.acp_session_id.is_empty() {
-                return Ok(entry.acp_session_id.clone());
+        let existing = self
+            .sessions
+            .lock()
+            .await
+            .get(user_id)
+            .map(|e| (e.acp_session_id.clone(), e.validated));
+        if let Some((sid, validated)) = existing {
+            if validated && !sid.is_empty() {
+                return Ok(sid);
+            }
+            if !sid.is_empty() {
+                // Restored from disk: the agent child was respawned, so it
+                // may not know this session. Load it; if the agent no longer
+                // has it, drop the mapping and create a fresh one below.
+                let mut guard = self.process.lock().await;
+                let proc = guard
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("ACP agent not running"))?;
+                let loaded = proc
+                    .request(
+                        "session/load",
+                        json!({
+                            "sessionId": sid,
+                            "cwd": std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("/tmp"))
+                                .to_string_lossy(),
+                            "mcpServers": []
+                        }),
+                    )
+                    .await;
+                match loaded {
+                    Ok(_) => {
+                        if let Some(entry) = self.sessions.lock().await.get_mut(user_id) {
+                            entry.validated = true;
+                        }
+                        return Ok(sid);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "ACP session/load failed for {user_id} ({e}); creating a fresh session"
+                        );
+                        self.sessions.lock().await.remove(user_id);
+                    }
+                }
             }
         }
         let mut guard = self.process.lock().await;
@@ -352,6 +398,7 @@ impl AcpBridge {
             AcpSessionEntry {
                 acp_session_id: acp_session_id.clone(),
                 buffer: Vec::new(),
+                validated: true,
             },
         );
         self.save_sessions().await;
