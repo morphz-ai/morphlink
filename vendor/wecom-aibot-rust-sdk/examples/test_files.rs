@@ -1,5 +1,4 @@
 /// 文件和图片下载测试 - 测试下载图片和文件功能
-
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -41,239 +40,271 @@ async fn main() {
 
     // ========== 连接事件 ==========
 
-    client.on_connected(|| {
-        println!("✅ WebSocket 已连接");
-    }).await;
+    client
+        .on_connected(|| {
+            println!("✅ WebSocket 已连接");
+        })
+        .await;
 
-    client.on_authenticated(|| {
-        println!("✅ 认证成功");
-    }).await;
+    client
+        .on_authenticated(|| {
+            println!("✅ 认证成功");
+        })
+        .await;
 
-    client.on_disconnected(|reason| {
-        println!("❌ 连接已断开：{}", reason);
-    }).await;
+    client
+        .on_disconnected(|reason| {
+            println!("❌ 连接已断开：{}", reason);
+        })
+        .await;
 
-    client.on_reconnecting(|attempt| {
-        println!("🔄 正在进行第 {} 次重连...", attempt);
-    }).await;
+    client
+        .on_reconnecting(|attempt| {
+            println!("🔄 正在进行第 {} 次重连...", attempt);
+        })
+        .await;
 
-    client.on_error(|error| {
-        eprintln!("❌ 发生错误：{}", error);
-    }).await;
+    client
+        .on_error(|error| {
+            eprintln!("❌ 发生错误：{}", error);
+        })
+        .await;
 
     // ========== 文本消息 - 简单回复 ==========
 
     let client_text = client.clone();
-    client.on_message_text(move |frame| {
-        let client_text = client_text.clone();
-        let body = frame.body.as_ref().and_then(|v| v.as_object());
-        let text_content = body
-            .and_then(|b| b.get("text"))
-            .and_then(|v| v.as_object())
-            .and_then(|t| t.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+    client
+        .on_message_text(move |frame| {
+            let client_text = client_text.clone();
+            let body = frame.body.as_ref().and_then(|v| v.as_object());
+            let text_content = body
+                .and_then(|b| b.get("text"))
+                .and_then(|v| v.as_object())
+                .and_then(|t| t.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-        println!("📩 收到文本消息：{}", text_content);
+            println!("📩 收到文本消息：{}", text_content);
 
-        let frame = frame.clone();
-        tokio::spawn(async move {
-            let stream_id = generate_req_id("stream");
-            match client_text
-                .reply_stream(&frame, &stream_id, &text_content, true, None, None)
-                .await
-            {
-                Ok(reply_frame) => {
-                    println!("✅ 回复成功，回执：cmd={:?}, errcode={:?}",
-                        reply_frame.cmd, reply_frame.errcode);
-                },
-                Err(e) => eprintln!("❌ 回复失败：{}", e),
-            }
-        });
-    }).await;
+            let frame = frame.clone();
+            tokio::spawn(async move {
+                let stream_id = generate_req_id("stream");
+                match client_text
+                    .reply_stream(&frame, &stream_id, &text_content, true, None, None)
+                    .await
+                {
+                    Ok(reply_frame) => {
+                        println!(
+                            "✅ 回复成功，回执：cmd={:?}, errcode={:?}",
+                            reply_frame.cmd, reply_frame.errcode
+                        );
+                    }
+                    Err(e) => eprintln!("❌ 回复失败：{}", e),
+                }
+            });
+        })
+        .await;
 
     // ========== 图片消息 - 下载并解密 ==========
 
     let client_image = client.clone();
     let download_dir_image = download_dir.clone();
-    client.on_message_image(move |frame| {
-        let client_image = client_image.clone();
-        let download_dir_image = download_dir_image.clone();
-        let frame = frame.clone();
+    client
+        .on_message_image(move |frame| {
+            let client_image = client_image.clone();
+            let download_dir_image = download_dir_image.clone();
+            let frame = frame.clone();
 
-        tokio::spawn(async move {
-            let body = frame.body.as_ref().and_then(|v| v.as_object());
-            let image_url = body
-                .and_then(|b| b.get("image"))
-                .and_then(|v| v.as_object())
-                .and_then(|i| i.get("url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let aes_key = body
-                .and_then(|b| b.get("image"))
-                .and_then(|v| v.as_object())
-                .and_then(|i| i.get("aeskey"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            tokio::spawn(async move {
+                let body = frame.body.as_ref().and_then(|v| v.as_object());
+                let image_url = body
+                    .and_then(|b| b.get("image"))
+                    .and_then(|v| v.as_object())
+                    .and_then(|i| i.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let aes_key = body
+                    .and_then(|b| b.get("image"))
+                    .and_then(|v| v.as_object())
+                    .and_then(|i| i.get("aeskey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
 
-            println!("🖼️ 收到图片消息：{}", image_url);
-            println!("   AES Key: {}", aes_key);
-            let stream_id = generate_req_id("stream");
+                println!("🖼️ 收到图片消息：{}", image_url);
+                println!("   AES Key: {}", aes_key);
+                let stream_id = generate_req_id("stream");
 
-            // 先回复收到图片的提示
-            let _ = client_image
-                .reply_stream(
-                    &frame,
-                    &stream_id,
-                    "收到您的图片消息 🖼️，正在下载...",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                // 先回复收到图片的提示
+                let _ = client_image
+                    .reply_stream(
+                        &frame,
+                        &stream_id,
+                        "收到您的图片消息 🖼️，正在下载...",
+                        false,
+                        None,
+                        None,
+                    )
+                    .await;
 
-            // 下载并解密图片
-            match client_image.download_file(&image_url, Some(&aes_key)).await {
-                Ok((data, filename)) => {
-                    println!("   ✅ 图片下载成功，大小：{} bytes, 文件名：{:?}", data.len(), filename);
+                // 下载并解密图片
+                match client_image.download_file(&image_url, Some(&aes_key)).await {
+                    Ok((data, filename)) => {
+                        println!(
+                            "   ✅ 图片下载成功，大小：{} bytes, 文件名：{:?}",
+                            data.len(),
+                            filename
+                        );
 
-                    // 回复下载成功
-                    let _ = client_image
-                        .reply_stream(
-                            &frame,
-                            &stream_id,
-                            &format!("✅ 图片下载成功！\n大小：{} bytes", data.len()),
-                            true,
-                            None,
-                            None,
-                        )
-                        .await;
+                        // 回复下载成功
+                        let _ = client_image
+                            .reply_stream(
+                                &frame,
+                                &stream_id,
+                                &format!("✅ 图片下载成功！\n大小：{} bytes", data.len()),
+                                true,
+                                None,
+                                None,
+                            )
+                            .await;
 
-                    // 保存文件到本地
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis();
-                    let output_path = download_dir_image.join(format!("downloaded_image_{}.jpg", timestamp));
-                    if let Err(e) = std::fs::write(&output_path, &data) {
-                        eprintln!("   ⚠️ 保存文件失败：{}", e);
-                    } else {
-                        println!("   ✅ 文件已保存到：{}", output_path.display());
+                        // 保存文件到本地
+                        let timestamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis();
+                        let output_path =
+                            download_dir_image.join(format!("downloaded_image_{}.jpg", timestamp));
+                        if let Err(e) = std::fs::write(&output_path, &data) {
+                            eprintln!("   ⚠️ 保存文件失败：{}", e);
+                        } else {
+                            println!("   ✅ 文件已保存到：{}", output_path.display());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("   ❌ 图片下载失败：{}", e);
+                        let _ = client_image
+                            .reply_stream(
+                                &frame,
+                                &stream_id,
+                                &format!("❌ 图片下载失败：{}", e),
+                                true,
+                                None,
+                                None,
+                            )
+                            .await;
                     }
                 }
-                Err(e) => {
-                    eprintln!("   ❌ 图片下载失败：{}", e);
-                    let _ = client_image
-                        .reply_stream(
-                            &frame,
-                            &stream_id,
-                            &format!("❌ 图片下载失败：{}", e),
-                            true,
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-            }
-        });
-    }).await;
+            });
+        })
+        .await;
 
     // ========== 文件消息 - 下载并解密 ==========
 
     let client_file = client.clone();
     let download_dir_file = download_dir.clone();
-    client.on_message_file(move |frame| {
-        let client_file = client_file.clone();
-        let download_dir_file = download_dir_file.clone();
-        let frame = frame.clone();
+    client
+        .on_message_file(move |frame| {
+            let client_file = client_file.clone();
+            let download_dir_file = download_dir_file.clone();
+            let frame = frame.clone();
 
-        tokio::spawn(async move {
-            let body = frame.body.as_ref().and_then(|v| v.as_object());
-            let file_url = body
-                .and_then(|b| b.get("file"))
-                .and_then(|v| v.as_object())
-                .and_then(|f| f.get("url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let aes_key = body
-                .and_then(|b| b.get("file"))
-                .and_then(|v| v.as_object())
-                .and_then(|f| f.get("aeskey"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let file_name = body
-                .and_then(|b| b.get("file"))
-                .and_then(|v| v.as_object())
-                .and_then(|f| f.get("filename"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("downloaded_file");
+            tokio::spawn(async move {
+                let body = frame.body.as_ref().and_then(|v| v.as_object());
+                let file_url = body
+                    .and_then(|b| b.get("file"))
+                    .and_then(|v| v.as_object())
+                    .and_then(|f| f.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let aes_key = body
+                    .and_then(|b| b.get("file"))
+                    .and_then(|v| v.as_object())
+                    .and_then(|f| f.get("aeskey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let file_name = body
+                    .and_then(|b| b.get("file"))
+                    .and_then(|v| v.as_object())
+                    .and_then(|f| f.get("filename"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("downloaded_file");
 
-            println!("📁 收到文件消息：{}", file_url);
-            println!("   文件名：{}", file_name);
-            println!("   AES Key: {}", aes_key);
-            let stream_id = generate_req_id("stream");
+                println!("📁 收到文件消息：{}", file_url);
+                println!("   文件名：{}", file_name);
+                println!("   AES Key: {}", aes_key);
+                let stream_id = generate_req_id("stream");
 
-            // 先回复收到文件的提示
-            let _ = client_file
-                .reply_stream(
-                    &frame,
-                    &stream_id,
-                    &format!("收到您的文件消息 📁\n文件名：{}\n正在下载...", file_name),
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                // 先回复收到文件的提示
+                let _ = client_file
+                    .reply_stream(
+                        &frame,
+                        &stream_id,
+                        &format!("收到您的文件消息 📁\n文件名：{}\n正在下载...", file_name),
+                        false,
+                        None,
+                        None,
+                    )
+                    .await;
 
-            // 下载并解密文件
-            match client_file.download_file(&file_url, Some(&aes_key)).await {
-                Ok((data, filename)) => {
-                    println!("   ✅ 文件下载成功，大小：{} bytes, 文件名：{:?}", data.len(), filename);
+                // 下载并解密文件
+                match client_file.download_file(&file_url, Some(&aes_key)).await {
+                    Ok((data, filename)) => {
+                        println!(
+                            "   ✅ 文件下载成功，大小：{} bytes, 文件名：{:?}",
+                            data.len(),
+                            filename
+                        );
 
-                    // 回复下载成功
-                    let _ = client_file
-                        .reply_stream(
-                            &frame,
-                            &stream_id,
-                            &format!("✅ 文件下载成功！\n文件名：{}\n大小：{} bytes", file_name, data.len()),
-                            true,
-                            None,
-                            None,
-                        )
-                        .await;
+                        // 回复下载成功
+                        let _ = client_file
+                            .reply_stream(
+                                &frame,
+                                &stream_id,
+                                &format!(
+                                    "✅ 文件下载成功！\n文件名：{}\n大小：{} bytes",
+                                    file_name,
+                                    data.len()
+                                ),
+                                true,
+                                None,
+                                None,
+                            )
+                            .await;
 
-                    // 保存文件到本地
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis();
-                    let output_path = download_dir_file.join(format!("downloaded_file_{}_{}",
-                        timestamp,
-                        filename.as_deref().unwrap_or("unknown")
-                    ));
-                    if let Err(e) = std::fs::write(&output_path, &data) {
-                        eprintln!("   ⚠️ 保存文件失败：{}", e);
-                    } else {
-                        println!("   ✅ 文件已保存到：{}", output_path.display());
+                        // 保存文件到本地
+                        let timestamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis();
+                        let output_path = download_dir_file.join(format!(
+                            "downloaded_file_{}_{}",
+                            timestamp,
+                            filename.as_deref().unwrap_or("unknown")
+                        ));
+                        if let Err(e) = std::fs::write(&output_path, &data) {
+                            eprintln!("   ⚠️ 保存文件失败：{}", e);
+                        } else {
+                            println!("   ✅ 文件已保存到：{}", output_path.display());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("   ❌ 文件下载失败：{}", e);
+                        let _ = client_file
+                            .reply_stream(
+                                &frame,
+                                &stream_id,
+                                &format!("❌ 文件下载失败：{}", e),
+                                true,
+                                None,
+                                None,
+                            )
+                            .await;
                     }
                 }
-                Err(e) => {
-                    eprintln!("   ❌ 文件下载失败：{}", e);
-                    let _ = client_file
-                        .reply_stream(
-                            &frame,
-                            &stream_id,
-                            &format!("❌ 文件下载失败：{}", e),
-                            true,
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-            }
-        });
-    }).await;
+            });
+        })
+        .await;
 
     // ========== 事件回调 - 欢迎语 ==========
 

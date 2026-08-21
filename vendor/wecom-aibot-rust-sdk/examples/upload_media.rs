@@ -1,8 +1,7 @@
 /// 上传临时素材示例 - 演示如何上传文件到企业微信
-
 use std::env;
-use std::path::Path;
 use std::fs;
+use std::path::Path;
 
 use dotenv::dotenv;
 use wecom_aibot_rust_sdk::{WSClient, WSClientOptions};
@@ -18,7 +17,9 @@ async fn main() {
     let secret = env::var("WECHAT_BOT_SECRET").expect("WECHAT_BOT_SECRET not set");
 
     // 检查是否提供了文件路径参数
-    let file_path = env::args().nth(1).expect("用法：cargo run --example upload_media <文件路径>");
+    let file_path = env::args()
+        .nth(1)
+        .expect("用法：cargo run --example upload_media <文件路径>");
 
     // 读取文件
     let file_data = fs::read(&file_path).expect("无法读取文件");
@@ -49,21 +50,29 @@ async fn main() {
 
     // ========== 连接事件 ==========
 
-    client.on_connected(|| {
-        println!("✅ WebSocket 已连接");
-    }).await;
+    client
+        .on_connected(|| {
+            println!("✅ WebSocket 已连接");
+        })
+        .await;
 
-    client.on_authenticated(|| {
-        println!("✅ 认证成功");
-    }).await;
+    client
+        .on_authenticated(|| {
+            println!("✅ 认证成功");
+        })
+        .await;
 
-    client.on_disconnected(|reason| {
-        println!("❌ 连接已断开：{}", reason);
-    }).await;
+    client
+        .on_disconnected(|reason| {
+            println!("❌ 连接已断开：{}", reason);
+        })
+        .await;
 
-    client.on_error(|error| {
-        eprintln!("❌ 发生错误：{}", error);
-    }).await;
+    client
+        .on_error(|error| {
+            eprintln!("❌ 发生错误：{}", error);
+        })
+        .await;
 
     // ========== 连接并上传 ==========
 

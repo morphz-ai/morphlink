@@ -2,7 +2,6 @@
 ///
 /// 对标 Node.js SDK src/api.ts
 /// 负责文件下载等 HTTP 辅助功能，以及通过 response_url 发送消息回复。
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,19 +97,12 @@ impl WeComApiClient {
     ) -> Result<(), SdkError> {
         self.logger
             .info(&format!("Sending reply to response_url: {}", response_url));
-        self.logger
-            .debug(&format!("Request body: {}", body));
+        self.logger.debug(&format!("Request body: {}", body));
 
-        let response = self
-            .client
-            .post(response_url)
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.client.post(response_url).json(&body).send().await?;
 
         let status = response.status();
-        self.logger
-            .debug(&format!("Response status: {}", status));
+        self.logger.debug(&format!("Response status: {}", status));
 
         let response = response.error_for_status()?;
         let result: serde_json::Value = response.json().await?;

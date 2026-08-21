@@ -1,5 +1,4 @@
 /// Echo 测试 - 收到消息后自动回复相同内容
-
 use std::env;
 use std::path::Path;
 
@@ -22,130 +21,134 @@ async fn main() {
 
     // ========== 连接事件 ==========
 
-    client.on_connected(|| {
-        println!("✅ WebSocket 已连接");
-    }).await;
+    client
+        .on_connected(|| {
+            println!("✅ WebSocket 已连接");
+        })
+        .await;
 
-    client.on_authenticated(|| {
-        println!("✅ 认证成功");
-    }).await;
+    client
+        .on_authenticated(|| {
+            println!("✅ 认证成功");
+        })
+        .await;
 
-    client.on_disconnected(|reason| {
-        println!("❌ 连接已断开：{}", reason);
-    }).await;
+    client
+        .on_disconnected(|reason| {
+            println!("❌ 连接已断开：{}", reason);
+        })
+        .await;
 
-    client.on_reconnecting(|attempt| {
-        println!("🔄 正在进行第 {} 次重连...", attempt);
-    }).await;
+    client
+        .on_reconnecting(|attempt| {
+            println!("🔄 正在进行第 {} 次重连...", attempt);
+        })
+        .await;
 
-    client.on_error(|error| {
-        eprintln!("❌ 发生错误：{}", error);
-    }).await;
+    client
+        .on_error(|error| {
+            eprintln!("❌ 发生错误：{}", error);
+        })
+        .await;
 
     // ========== 消息事件 - Echo 回复 ==========
 
     let client_text = client.clone();
-    client.on_message_text(move |frame| {
-        let client_text = client_text.clone();
+    client
+        .on_message_text(move |frame| {
+            let client_text = client_text.clone();
 
-        let body = frame.body.as_ref().and_then(|v| v.as_object());
-        let text_content = body
-            .and_then(|b| b.get("text"))
-            .and_then(|v| v.as_object())
-            .and_then(|t| t.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            let body = frame.body.as_ref().and_then(|v| v.as_object());
+            let text_content = body
+                .and_then(|b| b.get("text"))
+                .and_then(|v| v.as_object())
+                .and_then(|t| t.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-        println!("📩 收到文本消息：{}", text_content);
+            println!("📩 收到文本消息：{}", text_content);
 
-        // 克隆 frame 用于异步任务
-        let frame = frame.clone();
+            // 克隆 frame 用于异步任务
+            let frame = frame.clone();
 
-        // 启动异步任务进行回复
-        tokio::spawn(async move {
-            // 生成流式消息 ID
-            let stream_id = generate_req_id("stream");
+            // 启动异步任务进行回复
+            tokio::spawn(async move {
+                // 生成流式消息 ID
+                let stream_id = generate_req_id("stream");
 
-            println!("📤 正在回复：{}", text_content);
-            println!("🔍 使用 frame req_id: {}", frame.headers.req_id);
+                println!("📤 正在回复：{}", text_content);
+                println!("🔍 使用 frame req_id: {}", frame.headers.req_id);
 
-            // 使用流式回复
-            match client_text
-                .reply_stream(&frame, &stream_id, &text_content, true, None, None)
-                .await
-            {
-                Ok(reply_frame) => {
-                    println!("✅ 回复成功，回执：cmd={:?}, errcode={:?}",
-                        reply_frame.cmd, reply_frame.errcode);
-                },
-                Err(e) => eprintln!("❌ 回复失败：{}", e),
-            }
-        });
-    }).await;
+                // 使用流式回复
+                match client_text
+                    .reply_stream(&frame, &stream_id, &text_content, true, None, None)
+                    .await
+                {
+                    Ok(reply_frame) => {
+                        println!(
+                            "✅ 回复成功，回执：cmd={:?}, errcode={:?}",
+                            reply_frame.cmd, reply_frame.errcode
+                        );
+                    }
+                    Err(e) => eprintln!("❌ 回复失败：{}", e),
+                }
+            });
+        })
+        .await;
 
     // 也处理其他消息类型
     let client_image = client.clone();
-    client.on_message_image(move |frame| {
-        let client_image = client_image.clone();
+    client
+        .on_message_image(move |frame| {
+            let client_image = client_image.clone();
 
-        let body = frame.body.as_ref().and_then(|v| v.as_object());
-        let image_url = body
-            .and_then(|b| b.get("image"))
-            .and_then(|v| v.as_object())
-            .and_then(|i| i.get("url"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            let body = frame.body.as_ref().and_then(|v| v.as_object());
+            let image_url = body
+                .and_then(|b| b.get("image"))
+                .and_then(|v| v.as_object())
+                .and_then(|i| i.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-        println!("🖼️ 收到图片消息：{}", image_url);
+            println!("🖼️ 收到图片消息：{}", image_url);
 
-        let frame = frame.clone();
-        tokio::spawn(async move {
-            let stream_id = generate_req_id("stream");
-            let _ = client_image
-                .reply_stream(
-                    &frame,
-                    &stream_id,
-                    "收到您的图片消息 🖼️",
-                    true,
-                    None,
-                    None,
-                )
-                .await;
-        });
-    }).await;
+            let frame = frame.clone();
+            tokio::spawn(async move {
+                let stream_id = generate_req_id("stream");
+                let _ = client_image
+                    .reply_stream(&frame, &stream_id, "收到您的图片消息 🖼️", true, None, None)
+                    .await;
+            });
+        })
+        .await;
 
     let client_file = client.clone();
-    client.on_message_file(move |frame| {
-        let client_file = client_file.clone();
+    client
+        .on_message_file(move |frame| {
+            let client_file = client_file.clone();
 
-        let body = frame.body.as_ref().and_then(|v| v.as_object());
-        let file_url = body
-            .and_then(|b| b.get("file"))
-            .and_then(|v| v.as_object())
-            .and_then(|f| f.get("url"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            let body = frame.body.as_ref().and_then(|v| v.as_object());
+            let file_url = body
+                .and_then(|b| b.get("file"))
+                .and_then(|v| v.as_object())
+                .and_then(|f| f.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-        println!("📁 收到文件消息：{}", file_url);
+            println!("📁 收到文件消息：{}", file_url);
 
-        let frame = frame.clone();
-        tokio::spawn(async move {
-            let stream_id = generate_req_id("stream");
-            let _ = client_file
-                .reply_stream(
-                    &frame,
-                    &stream_id,
-                    "收到您的文件消息 📁",
-                    true,
-                    None,
-                    None,
-                )
-                .await;
-        });
-    }).await;
+            let frame = frame.clone();
+            tokio::spawn(async move {
+                let stream_id = generate_req_id("stream");
+                let _ = client_file
+                    .reply_stream(&frame, &stream_id, "收到您的文件消息 📁", true, None, None)
+                    .await;
+            });
+        })
+        .await;
 
     // ========== 事件回调 ==========
 

@@ -2,7 +2,6 @@
 ///
 /// 对标 Node.js SDK src/crypto.ts
 /// 提供文件加解密相关的功能函数，使用 AES-256-CBC 解密
-
 use aes::Aes256;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
@@ -56,12 +55,13 @@ pub fn decrypt_file(encrypted_data: &[u8], aes_key: &str) -> Result<Vec<u8>, Sdk
 
     // IV 取 aesKey 解码后的前 16 字节
     let iv = &key[..16];
-    let key_array: &[u8; 32] = key.as_slice().try_into().map_err(|_| {
-        SdkError::Decryption("Failed to convert key to array".to_string())
-    })?;
-    let iv_array: &[u8; 16] = iv.try_into().map_err(|_| {
-        SdkError::Decryption("Failed to convert iv to array".to_string())
-    })?;
+    let key_array: &[u8; 32] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| SdkError::Decryption("Failed to convert key to array".to_string()))?;
+    let iv_array: &[u8; 16] = iv
+        .try_into()
+        .map_err(|_| SdkError::Decryption("Failed to convert iv to array".to_string()))?;
 
     // 确保加密数据长度是 AES block size (16 字节) 的倍数
     // Node.js 的 setAutoPadding(false) 不会对不对齐的数据报错，
@@ -99,8 +99,8 @@ pub fn decrypt_file(encrypted_data: &[u8], aes_key: &str) -> Result<Vec<u8>, Sdk
 mod tests {
     use super::*;
     use aes::Aes256;
-    use cbc::cipher::{BlockEncryptMut, KeyIvInit};
     use cbc::cipher::block_padding::Pkcs7;
+    use cbc::cipher::{BlockEncryptMut, KeyIvInit};
 
     type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 
@@ -116,12 +116,13 @@ mod tests {
             .map_err(|e| SdkError::Decryption(format!("Failed to decode aes_key: {}", e)))?;
 
         let iv = &key[..16];
-        let key_array: &[u8; 32] = key.as_slice().try_into().map_err(|_| {
-            SdkError::Decryption("Failed to convert key to array".to_string())
-        })?;
-        let iv_array: &[u8; 16] = iv.try_into().map_err(|_| {
-            SdkError::Decryption("Failed to convert iv to array".to_string())
-        })?;
+        let key_array: &[u8; 32] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| SdkError::Decryption("Failed to convert key to array".to_string()))?;
+        let iv_array: &[u8; 16] = iv
+            .try_into()
+            .map_err(|_| SdkError::Decryption("Failed to convert iv to array".to_string()))?;
 
         let mut buf = data.to_vec();
         let data_len = data.len();

@@ -1,7 +1,6 @@
 /// 企业微信智能机器人 SDK 类型定义
 ///
 /// 对标 Node.js SDK src/types/ 目录下的全部类型
-
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
@@ -239,7 +238,10 @@ impl WsFrame {
     /// 获取 response_url（如果存在）
     pub fn response_url(&self) -> Option<String> {
         self.body.as_ref().and_then(|b| {
-            b.as_object()?.get("response_url")?.as_str().map(String::from)
+            b.as_object()?
+                .get("response_url")?
+                .as_str()
+                .map(String::from)
         })
     }
 }

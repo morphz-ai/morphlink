@@ -2,11 +2,10 @@
 ///
 /// 对标 Node.js SDK src/message-handler.ts
 /// 负责解析 WebSocket 帧并分发为具体的消息事件和事件回调。
-
 use std::sync::Arc;
 
-use crate::types::{WsCmd, WsFrame};
 use crate::types::Logger;
+use crate::types::{WsCmd, WsFrame};
 
 /// 消息事件类型
 #[derive(Debug, Clone)]
@@ -53,7 +52,8 @@ impl MessageHandler {
         match self.parse_frame(frame) {
             Ok(events) => events,
             Err(e) => {
-                self.logger.error(&format!("Failed to handle message: {}", e));
+                self.logger
+                    .error(&format!("Failed to handle message: {}", e));
                 vec![]
             }
         }
@@ -122,10 +122,8 @@ impl MessageHandler {
                 }
                 "feedback_event" => events.push(MessageEvent::FeedbackEvent(frame.clone())),
                 _ => {
-                    self.logger.debug(&format!(
-                        "Received unknown event type: {}",
-                        event_type
-                    ));
+                    self.logger
+                        .debug(&format!("Received unknown event type: {}", event_type));
                 }
             }
         } else {

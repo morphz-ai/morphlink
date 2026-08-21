@@ -2,7 +2,6 @@
 ///
 /// 对标 Node.js SDK src/logger.ts
 /// 带有日志级别和时间戳的控制台日志
-
 use crate::types::Logger;
 use std::io::{self, Write};
 
@@ -24,7 +23,13 @@ impl DefaultLogger {
     }
 
     fn log(&self, level: &str, message: &str) {
-        let line = format!("[{}] [{}] [{}] {}", Self::format_time(), self.prefix, level, message);
+        let line = format!(
+            "[{}] [{}] [{}] {}",
+            Self::format_time(),
+            self.prefix,
+            level,
+            message
+        );
         writeln!(io::stderr(), "{}", line).ok();
     }
 }

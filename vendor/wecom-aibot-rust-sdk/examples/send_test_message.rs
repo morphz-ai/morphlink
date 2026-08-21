@@ -1,5 +1,4 @@
 /// 发送测试消息示例
-
 use std::env;
 use std::path::Path;
 
@@ -23,52 +22,66 @@ async fn main() {
 
     // ========== 连接事件 ==========
 
-    client.on_connected(|| {
-        println!("✅ WebSocket 已连接");
-    }).await;
+    client
+        .on_connected(|| {
+            println!("✅ WebSocket 已连接");
+        })
+        .await;
 
-    client.on_authenticated(|| {
-        println!("✅ 认证成功");
-    }).await;
+    client
+        .on_authenticated(|| {
+            println!("✅ 认证成功");
+        })
+        .await;
 
-    client.on_disconnected(|reason| {
-        println!("❌ 连接已断开：{}", reason);
-    }).await;
+    client
+        .on_disconnected(|reason| {
+            println!("❌ 连接已断开：{}", reason);
+        })
+        .await;
 
-    client.on_error(|error| {
-        eprintln!("❌ 发生错误：{}", error);
-    }).await;
+    client
+        .on_error(|error| {
+            eprintln!("❌ 发生错误：{}", error);
+        })
+        .await;
 
     // ========== 消息事件 ==========
 
-    client.on_message_text(|frame| {
-        let body = frame.body.as_ref().and_then(|v| v.as_object());
-        let text_content = body
-            .and_then(|b| b.get("text"))
-            .and_then(|v| v.as_object())
-            .and_then(|t| t.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+    client
+        .on_message_text(|frame| {
+            let body = frame.body.as_ref().and_then(|v| v.as_object());
+            let text_content = body
+                .and_then(|b| b.get("text"))
+                .and_then(|v| v.as_object())
+                .and_then(|t| t.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
 
-        println!("📩 收到文本消息：{}", text_content);
-    }).await;
+            println!("📩 收到文本消息：{}", text_content);
+        })
+        .await;
 
-    client.on_message_image(|frame| {
-        let body = frame.body.as_ref().and_then(|v| v.as_object());
-        let image_url = body
-            .and_then(|b| b.get("image"))
-            .and_then(|v| v.as_object())
-            .and_then(|i| i.get("url"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+    client
+        .on_message_image(|frame| {
+            let body = frame.body.as_ref().and_then(|v| v.as_object());
+            let image_url = body
+                .and_then(|b| b.get("image"))
+                .and_then(|v| v.as_object())
+                .and_then(|i| i.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
 
-        println!("🖼️ 收到图片消息：{}", image_url);
-    }).await;
+            println!("🖼️ 收到图片消息：{}", image_url);
+        })
+        .await;
 
-    client.on_event_enter_chat(|frame| {
-        println!("👋 用户进入会话");
-        let _frame = frame;
-    }).await;
+    client
+        .on_event_enter_chat(|frame| {
+            println!("👋 用户进入会话");
+            let _frame = frame;
+        })
+        .await;
 
     // ========== 启动 ==========
 

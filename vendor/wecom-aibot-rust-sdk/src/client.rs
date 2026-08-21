@@ -2,21 +2,18 @@
 ///
 /// 对标 Node.js SDK src/client.ts
 /// 提供企业微信智能机器人的核心功能
-
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::json;
-use tokio::sync::{Mutex, RwLock};
 use tokio::sync::mpsc;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::api::WeComApiClient;
 use crate::crypto_utils::decrypt_file;
 use crate::logger::DefaultLogger;
 use crate::message_handler::{MessageEvent, MessageHandler};
-use crate::types::{
-    Logger, SdkError, WsCmd, WsFrame, WSClientOptions,
-};
+use crate::types::{Logger, SdkError, WSClientOptions, WsCmd, WsFrame};
 use crate::utils::generate_req_id;
 use crate::ws::WsConnectionManager;
 
@@ -488,14 +485,16 @@ impl WSClient {
 
         // 如果没有提供 aes_key，直接返回原始数据
         if aes_key.is_none() {
-            self.logger.warn("No aes_key provided, returning raw file data");
+            self.logger
+                .warn("No aes_key provided, returning raw file data");
             return Ok((encrypted_data, filename));
         }
 
         // 使用 AES-256-CBC 解密
         let decrypted_data = decrypt_file(&encrypted_data, aes_key.unwrap())?;
 
-        self.logger.info("File downloaded and decrypted successfully");
+        self.logger
+            .info("File downloaded and decrypted successfully");
         Ok((decrypted_data, filename))
     }
 
@@ -535,12 +534,14 @@ impl WSClient {
         file_data: &[u8],
         filename: &str,
     ) -> Result<serde_json::Value, SdkError> {
-        use std::hash::{Hash, Hasher};
         use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
 
         self.logger.info(&format!(
             "Uploading media file: {}, type: {}, size: {} bytes",
-            filename, media_type, file_data.len()
+            filename,
+            media_type,
+            file_data.len()
         ));
 
         // 计算文件 MD5（用于上传验证）
@@ -560,7 +561,8 @@ impl WSClient {
             .upload_media_init(media_type, filename, total_size, total_chunks, &md5)
             .await?;
 
-        self.logger.debug(&format!("Upload initialized, upload_id: {}", upload_id));
+        self.logger
+            .debug(&format!("Upload initialized, upload_id: {}", upload_id));
 
         // 2. 分片上传
         for (index, chunk) in file_data.chunks(CHUNK_SIZE).enumerate() {
@@ -575,10 +577,8 @@ impl WSClient {
         // 3. 完成上传
         let result = self.ws_manager.upload_media_finish(&upload_id).await?;
 
-        self.logger.info(&format!(
-            "Media upload completed, result: {:?}",
-            result
-        ));
+        self.logger
+            .info(&format!("Media upload completed, result: {:?}", result));
 
         Ok(result)
     }
@@ -588,7 +588,11 @@ impl WSClient {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        self.event_handlers.lock().await.connected.push(Arc::new(handler));
+        self.event_handlers
+            .lock()
+            .await
+            .connected
+            .push(Arc::new(handler));
     }
 
     pub async fn on_authenticated<F>(&self, handler: F)
@@ -628,14 +632,22 @@ impl WSClient {
     where
         F: Fn(&SdkError) + Send + Sync + 'static,
     {
-        self.event_handlers.lock().await.error.push(Arc::new(handler));
+        self.event_handlers
+            .lock()
+            .await
+            .error
+            .push(Arc::new(handler));
     }
 
     pub async fn on_message<F>(&self, handler: F)
     where
         F: Fn(&WsFrame) + Send + Sync + 'static,
     {
-        self.event_handlers.lock().await.message.push(Arc::new(handler));
+        self.event_handlers
+            .lock()
+            .await
+            .message
+            .push(Arc::new(handler));
     }
 
     pub async fn on_message_text<F>(&self, handler: F)
@@ -697,7 +709,11 @@ impl WSClient {
     where
         F: Fn(&WsFrame) + Send + Sync + 'static,
     {
-        self.event_handlers.lock().await.event.push(Arc::new(handler));
+        self.event_handlers
+            .lock()
+            .await
+            .event
+            .push(Arc::new(handler));
     }
 
     pub async fn on_event_enter_chat<F>(&self, handler: F)

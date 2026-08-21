@@ -49,7 +49,7 @@ fn parse_backend_config(data: &str, channel: &str, account_id: &str) -> Option<S
 
 /// Resolve the permission policy for one account: the account entry's
 /// `"permissions"` overrides the top-level `"permissions"` in backends.json;
-/// both accept "allow"/"deny" and the default is allow.
+/// both accept "allow"/"auto"/"deny"/"ask" and the default is allow.
 pub(crate) fn acp_permission_policy_for(channel: &str, account_id: &str) -> PermissionPolicy {
     let path = crate::paths::morphlink_home().join("backends.json");
     let Ok(data) = std::fs::read_to_string(path) else {
@@ -151,6 +151,15 @@ mod tests {
         assert_eq!(
             parse_permission_policy(channel_wins, "discord", "a"),
             PermissionPolicy::Deny
+        );
+        let tiers = r#"{"permissions":"auto","accounts":{"b":{"permissions":"ask"}}}"#;
+        assert_eq!(
+            parse_permission_policy(tiers, "wechat", "a"),
+            PermissionPolicy::Auto
+        );
+        assert_eq!(
+            parse_permission_policy(tiers, "wechat", "b"),
+            PermissionPolicy::Ask
         );
     }
 }

@@ -64,8 +64,8 @@ pub mod ws;
 pub use client::WSClient;
 pub use logger::DefaultLogger;
 pub use types::{
-    EventType, Logger, MessageType, SdkError, TemplateCardType, WsCmd, WsFrame, WsFrameHeaders,
-    WSClientOptions,
+    EventType, Logger, MessageType, SdkError, TemplateCardType, WSClientOptions, WsCmd, WsFrame,
+    WsFrameHeaders,
 };
 pub use utils::generate_req_id;
 

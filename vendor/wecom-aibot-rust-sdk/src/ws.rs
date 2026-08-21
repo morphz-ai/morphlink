@@ -2,23 +2,22 @@
 ///
 /// 对标 Node.js SDK src/ws.ts
 /// 负责维护与企业微信的 WebSocket 长连接，包括心跳、重连、认证、串行回复队列等。
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::sync::Mutex;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::sync::Mutex;
 use tokio::time;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async_tls_with_config, WebSocketStream};
 use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::{connect_async_tls_with_config, WebSocketStream};
 
-use crate::types::{Logger, SdkError, WsCmd, WsFrame, WsFrameHeaders, WSClientOptions};
+use crate::types::{Logger, SdkError, WSClientOptions, WsCmd, WsFrame, WsFrameHeaders};
 use crate::utils::generate_req_id;
 
 /// SDK 内置默认 WebSocket 连接地址
@@ -79,7 +78,11 @@ impl WsConnectionManager {
 
     /// 获取事件接收器
     pub async fn get_event_receiver(&self) -> mpsc::UnboundedReceiver<WsFrame> {
-        self.event_rx.lock().await.take().expect("Event receiver already taken")
+        self.event_rx
+            .lock()
+            .await
+            .take()
+            .expect("Event receiver already taken")
     }
 
     /// 建立 WebSocket 连接。
@@ -90,7 +93,8 @@ impl WsConnectionManager {
         *self.is_manual_close.lock().await = false;
 
         let ws_url = self.options.ws_url.as_deref().unwrap_or(DEFAULT_WS_URL);
-        self.logger.info(&format!("Connecting to WebSocket: {}...", ws_url));
+        self.logger
+            .info(&format!("Connecting to WebSocket: {}...", ws_url));
 
         let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<()>();
 
@@ -111,7 +115,8 @@ impl WsConnectionManager {
                 self.logger.info("WebSocket connection established");
             }
             Err(e) => {
-                self.logger.error(&format!("Failed to create WebSocket connection: {}", e));
+                self.logger
+                    .error(&format!("Failed to create WebSocket connection: {}", e));
                 return Err(e);
             }
         }
@@ -183,10 +188,7 @@ impl WsConnectionManager {
                             break;
                         }
                         Err(e) => {
-                            logger.error(&format!(
-                                "Reconnect attempt {} failed: {}",
-                                attempt, e
-                            ));
+                            logger.error(&format!("Reconnect attempt {} failed: {}", attempt, e));
                         }
                     }
                 }
@@ -209,17 +211,11 @@ impl WsConnectionManager {
     ) -> Result<(), SdkError> {
         let ws_url = options.ws_url.as_deref().unwrap_or(DEFAULT_WS_URL);
         let mut request = ws_url.into_client_request()?;
-        request.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            "aibot".parse().unwrap(),
-        );
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", "aibot".parse().unwrap());
 
-        let (ws_stream, _) = connect_async_tls_with_config(
-            request,
-            None,
-            false,
-            None,
-        ).await?;
+        let (ws_stream, _) = connect_async_tls_with_config(request, None, false, None).await?;
 
         let (mut ws_write, mut ws_read) = ws_stream.split();
         let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Message>();
@@ -277,7 +273,10 @@ impl WsConnectionManager {
 
     async fn _receive_loop(
         ws_read: &mut futures::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-        mut ws_write: futures::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+        mut ws_write: futures::stream::SplitSink<
+            WebSocketStream<MaybeTlsStream<TcpStream>>,
+            Message,
+        >,
         msg_rx: &mut mpsc::UnboundedReceiver<Message>,
         state: &Arc<Mutex<ConnectionState>>,
         logger: &Arc<dyn Logger>,
@@ -382,9 +381,10 @@ impl WsConnectionManager {
         };
 
         let msg = Message::Text(serde_json::to_string(&auth_frame)?);
-        ws_write.send(msg).await.map_err(|e| {
-            SdkError::WebSocket(format!("Failed to send auth frame: {}", e))
-        })?;
+        ws_write
+            .send(msg)
+            .await
+            .map_err(|e| SdkError::WebSocket(format!("Failed to send auth frame: {}", e)))?;
 
         self.logger.info("Auth frame sent");
         Ok(())
@@ -402,7 +402,10 @@ impl WsConnectionManager {
 
         // 消息推送回调 - 转发到事件通道
         if cmd == Some(WsCmd::CALLBACK) || cmd == Some(WsCmd::EVENT_CALLBACK) {
-            logger.debug(&format!("Received push message: {:?}, req_id={}", frame.body, req_id));
+            logger.debug(&format!(
+                "Received push message: {:?}, req_id={}",
+                frame.body, req_id
+            ));
             let _ = event_tx.send(frame.clone());
             return;
         }
@@ -441,7 +444,10 @@ impl WsConnectionManager {
         }
 
         // 未知帧类型
-        logger.debug(&format!("Received frame: cmd={:?}, req_id={}, errcode={:?}", cmd, req_id, frame.errcode));
+        logger.debug(&format!(
+            "Received frame: cmd={:?}, req_id={}, errcode={:?}",
+            cmd, req_id, frame.errcode
+        ));
     }
 
     /// 发送数据帧
@@ -457,10 +463,14 @@ impl WsConnectionManager {
                 Ok(_) => {
                     self.logger.debug("Message sent successfully on wire");
                     Ok(())
-                },
+                }
                 Err(e) => {
-                    self.logger.error(&format!("Failed to send message on wire: {}", e));
-                    Err(SdkError::WebSocket(format!("Failed to send message: {}", e)))
+                    self.logger
+                        .error(&format!("Failed to send message on wire: {}", e));
+                    Err(SdkError::WebSocket(format!(
+                        "Failed to send message: {}",
+                        e
+                    )))
                 }
             }
         } else {
@@ -489,7 +499,8 @@ impl WsConnectionManager {
         // 直接发送消息
         self.send(&frame).await?;
 
-        self.logger.debug(&format!("Reply message sent, reqId: {}", req_id));
+        self.logger
+            .debug(&format!("Reply message sent, reqId: {}", req_id));
 
         // 返回成功回执（模拟的，服务器可能不会返回 ack）
         Ok(WsFrame {
