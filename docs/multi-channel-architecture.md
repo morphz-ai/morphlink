@@ -1,12 +1,12 @@
 # MorphLink 多消息通道架构设计
 
-> 版本：v1 · 2026-08-19
-> 状态：提案（Proposal）
+> 版本：v2 · 2026-08-29
+> 状态：演进中（现有六通道已实现；注册表与能力声明已落地）
 > 关联 Mind Frame：`morphlink-multi-channel-design`
 
 ## 1. 背景与目标
 
-MorphLink 当前是微信（wechatbot）到 Morphz 的单通道消息桥。随着企业微信（wecom-cli / wecom crate）的接入验证完成，后续还要支持 Telegram、Discord、Slack、飞书等主流消息通道。
+MorphLink 当前已经实现微信、企业微信、Telegram、Discord、飞书和钉钉六个通道。下一阶段计划接入 QQ 官方机器人、LINE 和 Slack；规划项会进入统一注册表，但在网络 Adapter 完成前不会被 CLI 解析或启动。
 
 **目标**：让 MorphLink 成为一个通道可插拔的统一消息网关——新增一个通道 = 新增一个 Adapter，不动桥接核心，不动 Morphz。
 
@@ -14,7 +14,7 @@ MorphLink 当前是微信（wechatbot）到 Morphz 的单通道消息桥。随�
 
 ## 2. 现状评估
 
-当前代码仅两个文件：`src/main.rs`（629 行）+ `src/morphz_bridge.rs`（429 行）。
+当前代码已经拆分为 SDK、Backend、热加载、Morphz/ACP 后端及六个独立 `src/channels/*.rs` Adapter。历史上的“两文件单通道”描述只适用于最初设计阶段，不再代表当前代码状态。
 
 ### 2.1 已经通道无关、可直接复用的部分
 
@@ -74,6 +74,15 @@ ACP stdio 进程（codex / claude code 等，`src/acp_bridge.rs`）。
 不支持（回 JSON-RPC error），`ack_delivered` 对普通投递是空操作，`retry_delivery`
 只能回退内存缓冲。
 
+Morphz 最终回复的路由还必须区分入站回复与任务完成交付：
+
+- 普通 `chat/reply` 按 `root_turn_id` 查找对应入站消息的微信回复票据；缺失或未知的 root 仍然失败关闭，不能退回最近一条消息。
+- 仅当 `chat/reply` 同时包含 `delivery_kind=thread_delivery`、`thread_kind=delivery` 和 `disposition=deliver` 时，按任务完成通知投递。单条 `passthrough`、`deterministic_batch` 和 Delivery Composer 均使用合成交付 root，并非原始入站 root；`covers` 是 Thread ID，也不能当回复票据。
+- 这类完成通知显式使用 `ReplyContext::Latest`，从当前通道账号内、被轮询 Session 所对应用户的票据中取值；不跨账号或用户取票据，没有票据仍然拒绝发送。结算完成通知不删除其他入站回合的票据或 typing 租约。
+- 不按 actor 或 root 前缀猜测类型：Composer 的 actor 与快速交付不同。`chat/thread_completion_ready` 只是内部触发，不应额外发一次；`chat/no_reply` 和 `chat/runtime_error` 不走这个完成回复分支。既有逐事件 ack、隔离与重启去重机制不变。
+
+`src/channels/wechat_completion_tests.rs` 通过本地假 Runtime/iLink HTTP 端点验证实际 polling → 票据解析 → 发送请求 → ack → 重启重放链路；这不等同于线上部署或微信手机端送达验收。
+
 ACP 账号的权限审批由 `"permissions"` 策略控制（per-account 覆盖顶层，默认 `allow`）：
 
 | 档位 | 行为 |
@@ -87,19 +96,24 @@ ACP 账号的权限审批由 `"permissions"` 策略控制（per-account 覆盖�
 批准一律不算数（防盲批）；只有队列所属用户的决策词生效；队首 10 分钟无决策安全拒绝
 并推进下一条；agent 进程退出时悬挂审批全部安全取消并告知用户。
 
-### 3.1 Channel 抽象
+### 3.1 Channel 注册表与能力声明（当前已落地）
+
+`src/channels/registry.rs` 是当前真实的公共元数据层：
+
+- `ChannelDescriptor`：名称、展示信息、可用状态和支持边界；
+- `ChannelCapabilities`：私聊、群聊、thread、typing、消息编辑、原生流式、附件和富交互；
+- `SupportTier`：区分厂商官方 API 与社区协议；
+- `ChannelAvailability`：明确区分 `Implemented` 与 `Planned`；
+- `ProgressDelivery`：按能力选择 `NativeStreaming → EditInPlace → TypingThenFinal → FinalOnly` 的确定性降级。
+
+现有六个 Adapter 仍然是具体模块，并没有被一个统一 async trait 完全接管。下面的 trait 仍是后续减少 `sdk::start` 分支重复的目标形态，不是当前已经完成的事实：
 
 ```rust
 #[async_trait]
-trait Channel {
-    /// 启动上行监听，把归一化后的消息推入统一入口
+trait ChannelAdapter {
     async fn run_ingress(&self, tx: mpsc::Sender<InboundEnvelope>) -> Result<()>;
-
-    /// 下行投递
     async fn send(&self, out: OutboundEnvelope) -> Result<()>;
-
-    /// 能力声明：缺什么能力就降级什么，而不是让核心层适配
-    fn capabilities(&self) -> ChannelCaps; // typing / media / edit / thread ...
+    fn descriptor(&self) -> &'static ChannelDescriptor;
 }
 ```
 
@@ -154,11 +168,12 @@ Session 状态文件按 `(channel_kind, account_id)` 两级隔离。这是对现
 
 ### 3.5 进程模型
 
-`main.rs` 瘦身为 channel registry + 配置驱动：
+`main.rs` 已经是 SDK 上的薄 CLI；静态通道元数据由 registry 提供。运行调度目前仍在 `sdk::start` 中按具体 Adapter 显式分支：
 
-- 每个启用的通道起一个独立 tokio task；
+- 每个启用的通道/账号起独立 tokio task；
 - 所有通道通过 `Backend` 接缝连接 Agent 后端；Morphz 模式下各账号持有自己的 `MorphzBridge` 客户端（内部已有 per-session 锁与 cursor 状态）；
-- 单通道崩溃/掉线不影响其他通道；重连策略由各 Adapter 自行实现。
+- 单通道崩溃/掉线不影响其他通道；重连策略由各 Adapter 自行实现；
+- 后续可在不改变公共 `sdk::Channel` API 的前提下，把启动函数也登记到运行时 registry，进一步减少 `sdk::start` 的重复分支。
 
 ## 4. 能力差异与降级策略
 
@@ -199,9 +214,13 @@ Session 状态文件按 `(channel_kind, account_id)` 两级隔离。这是对现
 
 `channels/telegram.rs`：Bot API 长轮询 `getUpdates` + `sendMessage`，无需引入额外三方 crate。凭证支持 `TELEGRAM_BOT_TOKEN` 环境变量或 `~/.morphlink/telegram/credentials_{bot_id}.json`（兼容旧单文件 `credentials.json`）。Principal：`{user_id}@im.telegram`（私聊） / `{chat_id}@im.telegram.group`（群聊）。支持多 Bot 并发拉起、独立 `offset_{bot_id}.json` 与多账号管理/注销。CLI：`morphlink login --channel telegram`、`morphlink accounts`、`morphlink logout --channel telegram`。
 
-### 后续
+### 当前与后续
 
-Discord / Slack / 飞书按优先级逐个补 Adapter，均落在同一 trait 上。
+- 已实现并可启动：WeChat、WeCom、Telegram、Discord、Feishu、DingTalk；
+- 已登记但诚实标为 `Planned`：QQ Official Bot、LINE、Slack；
+- 规划项的 capabilities 表示目标能力，不表示网络协议、登录、收发或热加载已经实现；
+- QQ/LINE/Slack 各自完成凭证、Ingress、Delivery、路由恢复与测试后，才可升级为 `Implemented` 并加入 `Channel::ALL`；
+- 统一 async Adapter trait 与运行函数注册仍是后续重构，不在本次元数据重构中冒充完成。
 
 ## 6. 待决问题（Open Questions）
 

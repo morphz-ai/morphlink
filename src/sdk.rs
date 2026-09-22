@@ -11,74 +11,10 @@ use crate::hotload;
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
-/// A messaging channel MorphLink can bridge to Morphz.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Channel {
-    WeChat,
-    WeCom,
-    Telegram,
-    Discord,
-    Feishu,
-    DingTalk,
-}
-
-impl Channel {
-    /// Every supported channel, in display order.
-    pub const ALL: [Channel; 6] = [
-        Channel::WeChat,
-        Channel::WeCom,
-        Channel::Telegram,
-        Channel::Discord,
-        Channel::Feishu,
-        Channel::DingTalk,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Channel::WeChat => "wechat",
-            Channel::WeCom => "wecom",
-            Channel::Telegram => "telegram",
-            Channel::Discord => "discord",
-            Channel::Feishu => "feishu",
-            Channel::DingTalk => "dingtalk",
-        }
-    }
-
-    /// Parse a CLI/API channel name (`wechat | wecom | telegram | discord |
-    /// feishu | dingtalk`).
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "wechat" => Some(Channel::WeChat),
-            "wecom" => Some(Channel::WeCom),
-            "telegram" => Some(Channel::Telegram),
-            "discord" => Some(Channel::Discord),
-            "feishu" => Some(Channel::Feishu),
-            "dingtalk" => Some(Channel::DingTalk),
-            _ => None,
-        }
-    }
-
-    /// Heading used when listing this channel's accounts.
-    pub fn accounts_title(self) -> &'static str {
-        match self {
-            Channel::WeChat => "Logged-in WeChat accounts:",
-            Channel::WeCom => "Logged-in WeCom accounts:",
-            Channel::Telegram => "Logged-in Telegram bots:",
-            Channel::Discord => "Logged-in Discord bots:",
-            Channel::Feishu => "Logged-in Feishu apps:",
-            Channel::DingTalk => "Logged-in DingTalk apps:",
-        }
-    }
-
-    /// Noun used in `status` summaries (`account`, `bot`, `app`).
-    pub fn status_noun(self) -> &'static str {
-        match self {
-            Channel::WeChat | Channel::WeCom => "account",
-            Channel::Telegram | Channel::Discord => "bot",
-            Channel::Feishu | Channel::DingTalk => "app",
-        }
-    }
-}
+pub use crate::channels::registry::{
+    descriptor_by_name, Channel, ChannelAvailability, ChannelCapabilities, ChannelDescriptor,
+    ProgressDelivery, SupportTier, CHANNEL_REGISTRY,
+};
 
 /// Connection parameters for the Morphz gateway.
 #[derive(Clone, Debug)]

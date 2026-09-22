@@ -1218,13 +1218,19 @@ async fn run_with_creds(creds: AppCreds, url: String, token: String, timeout: u6
                         )
                         .await
                         {
-                            deliver_bridge
+                            if let Err(e) = deliver_bridge
                                 .ack_delivered(&user_id, &session_id, sequence)
-                                .await;
+                                .await
+                            {
+                                warn!("failed to persist delivery ack for seq {sequence}: {e}");
+                            }
                         } else {
-                            deliver_bridge
+                            if let Err(e) = deliver_bridge
                                 .retry_delivery(&user_id, &session_id, sequence)
-                                .await;
+                                .await
+                            {
+                                warn!("failed to persist delivery retry for seq {sequence}: {e}");
+                            }
                         }
                     }
                 }

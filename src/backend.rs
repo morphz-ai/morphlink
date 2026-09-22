@@ -234,15 +234,35 @@ impl Backend {
     }
 
     /// Confirm the channel delivered the event.
-    pub async fn ack_delivered(&self, user_id: &str, session_id: &str, sequence: i64) {
+    pub async fn ack_delivered(&self, user_id: &str, session_id: &str, sequence: i64) -> Result<()> {
         match self {
             Backend::Morphz(b) => b.ack_delivered(user_id, session_id, sequence).await,
             Backend::Acp(b) => b.ack_delivered(user_id, session_id, sequence).await,
         }
     }
 
+    /// Permanently suppress a delivery whose channel outcome is unsafe to retry.
+    pub async fn quarantine_delivery(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        sequence: i64,
+        reason_class: &str,
+    ) -> Result<()> {
+        match self {
+            Backend::Morphz(b) => {
+                b.quarantine_delivery(user_id, session_id, sequence, reason_class)
+                    .await
+            }
+            Backend::Acp(b) => {
+                b.quarantine_delivery(user_id, session_id, sequence, reason_class)
+                    .await
+            }
+        }
+    }
+
     /// Rewind after a failed channel send so the event is delivered again.
-    pub async fn retry_delivery(&self, user_id: &str, session_id: &str, sequence: i64) {
+    pub async fn retry_delivery(&self, user_id: &str, session_id: &str, sequence: i64) -> Result<()> {
         match self {
             Backend::Morphz(b) => b.retry_delivery(user_id, session_id, sequence).await,
             Backend::Acp(b) => b.retry_delivery(user_id, session_id, sequence).await,

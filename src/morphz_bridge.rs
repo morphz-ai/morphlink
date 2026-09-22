@@ -1,10 +1,10 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Morphz API 桥接器（trusted_gateway 模式）。
 ///
@@ -19,6 +19,9 @@ pub struct MorphzBridge {
     channel: String,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     sessions_file: PathBuf,
+    /// Serialize state snapshots so an older concurrent save can never replace
+    /// a newer delivery settlement on disk.
+    save_lock: Arc<Mutex<()>>,
     /// Verbosity gate for `chat/progress` events. The Runtime emits the
     /// complete progress stream; how much of it reaches the channel user is
     /// decided here at the delivery layer.
@@ -73,12 +76,149 @@ struct Event {
     payload: serde_json::Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingVisibleText {
+    assistant_sequence: i64,
+    text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VisibleTextDisposition {
+    SuppressForReply,
+    DeliverOnNoReply,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TerminalVisibleText {
+    assistant_sequence: Option<i64>,
+    text: Option<String>,
+    disposition: VisibleTextDisposition,
+}
+
+/// Durable user-visible text awaiting the Runtime's authoritative terminal event.
+///
+/// Tool names are deliberately absent: any non-empty `chat/assistant_call` text is
+/// staged by Thread. `chat/reply` suppresses the staged duplicate, while
+/// `chat/no_reply` promotes it to the terminal channel delivery. Terminal records
+/// survive retries/restarts and are removed only after that exact event is acked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct VisibleTextState {
+    pending_by_thread: HashMap<String, PendingVisibleText>,
+    terminal_by_sequence: HashMap<i64, TerminalVisibleText>,
+}
+
+impl VisibleTextState {
+    fn stage(&mut self, thread_key: Option<String>, assistant_sequence: i64, text: &str) {
+        let Some(thread_key) = thread_key else {
+            return;
+        };
+        let text = text.trim();
+        if text.is_empty()
+            || self
+                .terminal_by_sequence
+                .values()
+                .any(|terminal| terminal.assistant_sequence == Some(assistant_sequence))
+        {
+            return;
+        }
+        let should_replace = match self.pending_by_thread.get(&thread_key) {
+            Some(current) => assistant_sequence >= current.assistant_sequence,
+            None => true,
+        };
+        if should_replace {
+            self.pending_by_thread.insert(
+                thread_key,
+                PendingVisibleText {
+                    assistant_sequence,
+                    text: text.to_string(),
+                },
+            );
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        thread_key: Option<&str>,
+        terminal_sequence: i64,
+        disposition: VisibleTextDisposition,
+    ) -> TerminalVisibleText {
+        if let Some(existing) = self.terminal_by_sequence.get(&terminal_sequence).cloned() {
+            if let (Some(thread_key), Some(assistant_sequence)) =
+                (thread_key, existing.assistant_sequence)
+            {
+                let replayed_source = self
+                    .pending_by_thread
+                    .get(thread_key)
+                    .is_some_and(|pending| pending.assistant_sequence <= assistant_sequence);
+                if replayed_source {
+                    self.pending_by_thread.remove(thread_key);
+                }
+            }
+            return existing;
+        }
+
+        let pending = thread_key.and_then(|key| self.pending_by_thread.remove(key));
+        let terminal = TerminalVisibleText {
+            assistant_sequence: pending.as_ref().map(|pending| pending.assistant_sequence),
+            text: pending.map(|pending| pending.text),
+            disposition,
+        };
+        self.terminal_by_sequence
+            .insert(terminal_sequence, terminal.clone());
+        terminal
+    }
+
+    fn acknowledge(&mut self, terminal_sequence: i64) -> bool {
+        self.terminal_by_sequence
+            .remove(&terminal_sequence)
+            .is_some()
+    }
+
+    fn first_unacknowledged_terminal(&self) -> Option<i64> {
+        self.terminal_by_sequence.keys().min().copied()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum DeliverySettlement {
+    Confirmed,
+    Quarantined { reason_class: String },
+}
+
+const MAX_RETAINED_DELIVERY_SETTLEMENTS: usize = 512;
+
+/// Advance across every delivery already settled by the channel, while never
+/// crossing an earlier Runtime terminal that is still awaiting a disposition.
+/// Keeping later settlements as tombstones is what prevents a restart from
+/// sending those already-finished events again while an earlier event blocks
+/// the durable cursor.
+fn cursor_after_delivery_settlement(
+    current_cursor: i64,
+    settled_sequence: i64,
+    visible_text: &VisibleTextState,
+    settled_deliveries: &BTreeMap<i64, DeliverySettlement>,
+) -> i64 {
+    let furthest_settled = settled_deliveries
+        .last_key_value()
+        .map(|(sequence, _)| *sequence)
+        .unwrap_or(settled_sequence)
+        .max(settled_sequence);
+    let candidate = visible_text
+        .first_unacknowledged_terminal()
+        .filter(|pending| *pending <= furthest_settled)
+        .map_or(furthest_settled, |pending| pending.saturating_sub(1));
+    current_cursor.max(candidate)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct SessionEntry {
     session_id: String,
-    /// Durable cursor: advanced only by ack_delivered after the channel
-    /// confirms delivery, and persisted. A crash before ack replays the
-    /// event on restart (at-least-once delivery).
+    /// Durable cursor: advanced only after the channel confirms delivery or
+    /// explicitly quarantines an outcome whose send status cannot be retried
+    /// safely. A crash before either disposition replays the event.
     cursor: i64,
     /// In-process fetch watermark. Prevents re-fetching events already
     /// returned by poll_deliveries in this process. Not a restart cursor:
@@ -88,6 +228,60 @@ struct SessionEntry {
     /// How much progress this user wants delivered. Missing in old files.
     #[serde(default)]
     progress_level: ProgressLevel,
+    /// Tool-agnostic visible text staging and terminal retry state.
+    #[serde(default)]
+    visible_text: VisibleTextState,
+    /// Exact event dispositions beyond (or recently behind) `cursor`. These
+    /// tombstones suppress duplicate external sends when an earlier terminal
+    /// keeps the cursor behind a later event that already finished.
+    #[serde(default)]
+    settled_deliveries: BTreeMap<i64, DeliverySettlement>,
+}
+
+fn prune_settled_deliveries(entry: &mut SessionEntry) {
+    while entry.settled_deliveries.len() > MAX_RETAINED_DELIVERY_SETTLEMENTS {
+        let Some((&sequence, _)) = entry.settled_deliveries.first_key_value() else {
+            break;
+        };
+        if sequence > entry.cursor {
+            break;
+        }
+        entry.settled_deliveries.remove(&sequence);
+    }
+}
+
+// A cancelled model attempt is not necessarily a finished execution. Only the
+// terminal, non-continuing DialogueTurn contract proves this inbound was replaced.
+fn cancelled_inbound(payload: &serde_json::Value) -> bool {
+    payload.get("state").and_then(|v| v.as_str()) == Some("cancelled")
+        && payload.get("terminal").and_then(|v| v.as_bool()) == Some(true)
+        && payload.get("continuation_pending").and_then(|v| v.as_bool()) == Some(false)
+        && payload.get("thread_kind").and_then(|v| v.as_str()) == Some("dialogue_turn")
+        && payload.get("root_turn_id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+}
+
+#[test]
+fn cancelled_inbound_requires_terminal_noncontinuing_dialogue() {
+    let p = serde_json::json!({"state":"cancelled", "terminal":true,
+        "continuation_pending":false, "thread_kind":"dialogue_turn", "root_turn_id":"old"});
+    assert!(cancelled_inbound(&p));
+    for (key, value) in [("terminal", serde_json::json!(false)),
+        ("continuation_pending", serde_json::json!(true)),
+        ("thread_kind", serde_json::json!("execution")),
+        ("root_turn_id", serde_json::json!("")),
+        ("state", serde_json::json!("streaming"))] {
+        let mut other = p.clone(); other[key] = value;
+        assert!(!cancelled_inbound(&other));
+    }
+}
+
+fn terminal_visible_disposition(topic: &str) -> Option<VisibleTextDisposition> {
+    match topic {
+        "chat/reply" => Some(VisibleTextDisposition::SuppressForReply),
+        "chat/no_reply" => Some(VisibleTextDisposition::DeliverOnNoReply),
+        "chat/runtime_error" => Some(VisibleTextDisposition::Discard),
+        _ => None,
+    }
 }
 
 /// Durable restart position is `cursor`. Using a missing/stale `polled`
@@ -95,6 +289,7 @@ struct SessionEntry {
 /// deliveries (`polled` > `cursor`).
 fn restore_session_entry(mut entry: SessionEntry) -> SessionEntry {
     entry.polled = entry.cursor;
+    prune_settled_deliveries(&mut entry);
     entry
 }
 
@@ -107,6 +302,55 @@ fn rewound_polled(polled: i64, sequence: i64) -> i64 {
 pub struct SubmitReceipt {
     pub client_message_id: String,
     pub event_id: Option<String>,
+}
+
+/// Identifies which inbound WeChat reply ticket a terminal delivery belongs to.
+///
+/// Ordinary Runtime terminal replies use their stable inbound `root_turn_id`.
+/// Explicit task-completion replies have a synthetic delivery root, not an
+/// inbound ticket, and use `Latest` like proactive messages. That route stays
+/// scoped to the polled Session's user within the channel account. A backend
+/// without Runtime root turns may also explicitly use `Latest`. Missing ordinary
+/// roots remain fail-closed rather than falling back to another turn's context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyContext {
+    RootTurn(String),
+    Latest,
+    MissingRootTurn,
+}
+
+impl ReplyContext {
+    /// Called only for `chat/reply`, never an internal completion trigger,
+    /// `chat/no_reply`, or `chat/runtime_error`. Both the fast router and Composer
+    /// mark final task-completion deliveries this way. Their roots are synthetic;
+    /// `covers` contains Thread IDs, not inbound reply-ticket IDs.
+    fn from_runtime_reply_payload(payload: &serde_json::Value) -> Self {
+        if payload.get("delivery_kind").and_then(|v| v.as_str()) == Some("thread_delivery")
+            && payload.get("thread_kind").and_then(|v| v.as_str()) == Some("delivery")
+            && payload.get("disposition").and_then(|v| v.as_str()) == Some("deliver")
+        {
+            // Do not classify by actor or a root prefix: Composer uses a different
+            // actor, and neither identifies ordinary inbound replies safely.
+            return Self::Latest;
+        }
+        Self::from_runtime_payload(payload)
+    }
+
+    fn from_runtime_payload(payload: &serde_json::Value) -> Self {
+        payload
+            .get("root_turn_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| Self::RootTurn(value.to_string()))
+            .unwrap_or(Self::MissingRootTurn)
+    }
+
+    pub fn root_turn_id(&self) -> Option<&str> {
+        match self {
+            Self::RootTurn(root_turn_id) => Some(root_turn_id),
+            Self::Latest | Self::MissingRootTurn => None,
+        }
+    }
 }
 
 /// How much progress traffic reaches one channel user. Persisted per user and
@@ -184,6 +428,7 @@ struct ProgressGate {
 /// what the thread is doing. Later updates of a thread whose first update
 /// never arrived are not announced.
 const THREAD_ANNOUNCEMENT: &str = "⏳ 已启动后台任务：";
+const THREAD_ANNOUNCEMENT_BARE: &str = "⏳ 已启动后台任务";
 
 /// The first line of an update, truncated so the announcement stays one short
 /// message on a chat channel.
@@ -199,12 +444,39 @@ fn first_line(text: &str) -> String {
 }
 
 impl ProgressGate {
+    fn thread_key(user_id: &str, session_id: &str, thread_id: Option<&str>) -> String {
+        format!("{}:{}", user_id, thread_id.unwrap_or(session_id))
+    }
+
     fn key_of(ev: &ProgressEvent) -> String {
-        format!(
-            "{}:{}",
-            ev.user_id,
-            ev.thread_id.as_deref().unwrap_or(&ev.session_id)
-        )
+        Self::thread_key(&ev.user_id, &ev.session_id, ev.thread_id.as_deref())
+    }
+
+    /// Check if a thread start needs to be announced (e.g. on a tool-bearing
+    /// assistant_call before any progress update). If it was not seen yet, mark
+    /// seen and return a bare announcement event. Callers must first filter out
+    /// pure-text `chat/assistant_call` events (`tool_calls: []`).
+    fn announce_thread_start(
+        &mut self,
+        user_id: &str,
+        session_id: &str,
+        sequence: i64,
+        thread_id: Option<String>,
+    ) -> Option<ProgressEvent> {
+        let key = Self::thread_key(user_id, session_id, thread_id.as_deref());
+        if self.seen.insert(key) {
+            Some(ProgressEvent {
+                user_id: user_id.to_string(),
+                session_id: session_id.to_string(),
+                sequence,
+                text: THREAD_ANNOUNCEMENT_BARE.to_string(),
+                kind: None,
+                thread_id,
+                terminal: false,
+            })
+        } else {
+            None
+        }
     }
 
     /// Gate one incoming progress event; `Some` means deliver it now.
@@ -227,6 +499,15 @@ impl ProgressGate {
             ProgressLevel::Notify => None,
             ProgressLevel::Detail | ProgressLevel::Trace => Some(ev),
         }
+    }
+
+    /// Drop the seen key for one finished thread so a later turn that reuses
+    /// the same thread id can announce again. Sibling threads of the same user
+    /// must not be cleared: concurrent dialogue on one IM account would otherwise
+    /// re-announce every in-flight progress as if it were the first.
+    fn finish_thread(&mut self, user_id: &str, session_id: &str, thread_id: Option<&str>) {
+        let key = Self::thread_key(user_id, session_id, thread_id);
+        self.seen.remove(&key);
     }
 }
 
@@ -269,6 +550,51 @@ fn trace_line(topic: &str, payload: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Runtime emits `chat/assistant_call` for every model response, including
+/// pure text replies (`tool_calls: []`, often `terminal_outcome: true`)
+/// immediately before `chat/reply`. Only a non-empty tool-call list means
+/// the model actually started background work.
+fn assistant_call_has_tools(payload: &serde_json::Value) -> bool {
+    let nonempty = |key: &str| {
+        payload
+            .get(key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+    };
+    nonempty("tool_calls") || nonempty("continuation_tool_calls")
+}
+
+/// Stable response lane used across the multiple model attempts in one Thread.
+/// Runtime activations/attempts change after tool results, so they are only
+/// fallbacks when a Thread or root-turn identifier is unavailable.
+fn response_thread_key(payload: &serde_json::Value) -> Option<String> {
+    [
+        ("thread_id", "thread"),
+        ("root_turn_id", "root"),
+        ("attempt_id", "attempt"),
+        ("activation_id", "activation"),
+    ]
+    .into_iter()
+    .find_map(|(field, prefix)| {
+        payload
+            .get(field)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("{prefix}:{value}"))
+    })
+}
+
+/// Any non-empty visible Assistant text is eligible for staging, regardless of
+/// whether the accompanying internal call is objective_update, context_tx,
+/// schedule_tx, or a future tool unknown to MorphLink.
+fn assistant_call_visible_text(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("text")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
 /// A trace line is a glance at what is running, never the whole payload.
 fn trace_summary(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -290,17 +616,20 @@ pub enum BridgeDelivery {
         sequence: i64,
         text: String,
         attachments: Vec<String>,
+        reply_context: ReplyContext,
     },
     NoReply {
         user_id: String,
         session_id: String,
         sequence: i64,
+        reply_context: ReplyContext,
     },
     RuntimeError {
         user_id: String,
         session_id: String,
         sequence: i64,
         error: String,
+        reply_context: ReplyContext,
     },
     /// Non-terminal progress (`chat/progress`). `thread_id` identifies the
     /// background Thread the progress belongs to, so card-capable channels can
@@ -330,6 +659,7 @@ impl BridgeDelivery {
                 user_id,
                 session_id,
                 sequence,
+                ..
             }
             | BridgeDelivery::RuntimeError {
                 user_id,
@@ -343,6 +673,15 @@ impl BridgeDelivery {
                 sequence,
                 ..
             } => (user_id.clone(), session_id.clone(), *sequence),
+        }
+    }
+
+    pub fn reply_context(&self) -> Option<&ReplyContext> {
+        match self {
+            BridgeDelivery::Reply { reply_context, .. }
+            | BridgeDelivery::NoReply { reply_context, .. }
+            | BridgeDelivery::RuntimeError { reply_context, .. } => Some(reply_context),
+            BridgeDelivery::Progress { .. } => None,
         }
     }
 }
@@ -377,6 +716,53 @@ fn account_state_file(channel: &str, account_id: &str) -> PathBuf {
 }
 
 impl MorphzBridge {
+    /// Isolated state for wire-to-channel regression tests; never touches HOME.
+    #[cfg(test)]
+    pub(crate) fn test_session(
+        base_url: &str,
+        sessions_file: PathBuf,
+        user_id: &str,
+        session_id: &str,
+    ) -> Self {
+        let mut bridge = Self {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            base_url: base_url.to_string(),
+            token: String::new(),
+            channel: "wechat".to_string(),
+            sessions: Arc::new(Mutex::new(HashMap::from([(
+                user_id.to_string(),
+                SessionEntry {
+                    session_id: session_id.to_string(),
+                    cursor: 0,
+                    polled: 0,
+                    progress_level: ProgressLevel::default(),
+                    visible_text: VisibleTextState::default(),
+                    settled_deliveries: BTreeMap::new(),
+                },
+            )]))),
+            sessions_file,
+            save_lock: Arc::new(Mutex::new(())),
+            progress: Arc::new(Mutex::new(ProgressGate::default())),
+        };
+        if bridge.sessions_file.exists() {
+            let saved: HashMap<String, SessionEntry> = serde_json::from_slice(
+                &std::fs::read(&bridge.sessions_file).unwrap(),
+            )
+            .unwrap();
+            bridge.sessions = Arc::new(Mutex::new(
+                saved
+                    .into_iter()
+                    .map(|(user, entry)| (user, restore_session_entry(entry)))
+                    .collect(),
+            ));
+        }
+        bridge
+    }
+
     pub fn new(
         base_url: &str,
         token: &str,
@@ -412,6 +798,7 @@ impl MorphzBridge {
             channel: channel.to_string(),
             sessions: Arc::new(Mutex::new(sessions)),
             sessions_file,
+            save_lock: Arc::new(Mutex::new(())),
             progress: Arc::new(Mutex::new(ProgressGate::default())),
         }
     }
@@ -428,16 +815,39 @@ impl MorphzBridge {
         }
     }
 
-    async fn save_sessions(&self) {
+    async fn save_sessions(&self) -> Result<()> {
+        let _save_guard = self.save_lock.lock().await;
         let snapshot = self.sessions.lock().await.clone();
-        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-            if let Some(parent) = self.sessions_file.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        let json = match serde_json::to_string_pretty(&snapshot) {
+            Ok(json) => json,
+            Err(e) => {
+                warn!("failed to encode session mappings: {}", e);
+                return Err(anyhow!("failed to encode session mappings: {e}"));
             }
-            if let Err(e) = std::fs::write(&self.sessions_file, json) {
-                warn!("failed to persist session mappings: {}", e);
+        };
+        if let Some(parent) = self.sessions_file.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warn!("failed to create session state directory: {}", e);
+                return Err(anyhow!("failed to create session state directory: {e}"));
             }
         }
+        let file_name = self
+            .sessions_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("sessions.json");
+        let temp_path = self.sessions_file.with_file_name(format!(
+            ".{file_name}.{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        let result = std::fs::write(&temp_path, json)
+            .and_then(|_| std::fs::rename(&temp_path, &self.sessions_file));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&temp_path);
+            warn!("failed to atomically persist session mappings: {}", e);
+            return Err(anyhow!("failed to atomically persist session mappings: {e}"));
+        }
+        Ok(())
     }
 
     async fn ensure_session(&self, user_id: &str) -> Result<String> {
@@ -488,9 +898,16 @@ impl MorphzBridge {
                 cursor: 0,
                 polled: 0,
                 progress_level: ProgressLevel::default(),
+                visible_text: VisibleTextState::default(),
+                settled_deliveries: BTreeMap::new(),
             },
         );
-        self.save_sessions().await;
+        if let Err(e) = self.save_sessions().await {
+            error!(
+                "failed to persist new session mapping for {}: {}",
+                user_id, e
+            );
+        }
         Ok(session.id)
     }
 
@@ -569,7 +986,7 @@ impl MorphzBridge {
             .collect();
 
         let mut deliveries = Vec::new();
-        let mut polled_updates: Vec<(String, String, i64)> = Vec::new();
+        let mut session_updates: Vec<(String, String, i64, VisibleTextState)> = Vec::new();
 
         for (user_id, entry) in sessions {
             let events_url = format!(
@@ -606,6 +1023,8 @@ impl MorphzBridge {
             };
 
             let mut last_polled = entry.polled;
+            let mut visible_text = entry.visible_text.clone();
+            let mut visible_text_dirty = false;
             for event in events_resp.events {
                 last_polled = last_polled.max(event.sequence);
                 if event.sequence <= entry.cursor {
@@ -613,8 +1032,56 @@ impl MorphzBridge {
                 }
                 let session_id = entry.session_id.clone();
                 let sequence = event.sequence;
+
+                // A later event may have been confirmed or quarantined while an
+                // earlier terminal held the durable cursor behind it. Replaying
+                // from that cursor must rebuild/clear any staged visible text,
+                // but must never emit the settled event to the channel again.
+                if entry.settled_deliveries.contains_key(&sequence) {
+                    if let Some(disposition) = terminal_visible_disposition(&event.topic) {
+                        let thread_id = event.payload.get("thread_id").and_then(|v| v.as_str());
+                        self.progress
+                            .lock()
+                            .await
+                            .finish_thread(&user_id, &session_id, thread_id);
+                        let thread_key = response_thread_key(&event.payload);
+                        visible_text.resolve(thread_key.as_deref(), sequence, disposition);
+                        visible_text.acknowledge(sequence);
+                        visible_text_dirty = true;
+                    }
+                    continue;
+                }
+
                 match event.topic.as_str() {
+                    "runtime/model_attempt_state" if cancelled_inbound(&event.payload) => {
+                        let thread_id = event.payload.get("thread_id").and_then(|v| v.as_str());
+                        self.progress.lock().await.finish_thread(&user_id, &session_id, thread_id);
+                        let thread_key = response_thread_key(&event.payload);
+                        visible_text.resolve(thread_key.as_deref(), sequence, VisibleTextDisposition::Discard);
+                        visible_text_dirty = true;
+                        // No text is sent for a replaced input. The existing confirmed
+                        // NoReply delivery path releases only this root's typing lease.
+                        deliveries.push(BridgeDelivery::NoReply {
+                            user_id: user_id.clone(),
+                            session_id,
+                            sequence,
+                            reply_context: ReplyContext::from_runtime_payload(&event.payload),
+                        });
+                    }
                     "chat/reply" => {
+                        let thread_id = event.payload.get("thread_id").and_then(|v| v.as_str());
+                        self.progress
+                            .lock()
+                            .await
+                            .finish_thread(&user_id, &session_id, thread_id);
+                        let thread_key = response_thread_key(&event.payload);
+                        visible_text.resolve(
+                            thread_key.as_deref(),
+                            sequence,
+                            VisibleTextDisposition::SuppressForReply,
+                        );
+                        visible_text_dirty = true;
+
                         let raw = event
                             .payload
                             .get("text")
@@ -631,13 +1098,75 @@ impl MorphzBridge {
                             sequence,
                             text,
                             attachments,
+                            reply_context: ReplyContext::from_runtime_reply_payload(&event.payload),
                         });
                     }
-                    "chat/no_reply" => deliveries.push(BridgeDelivery::NoReply {
-                        user_id: user_id.clone(),
-                        session_id,
-                        sequence,
-                    }),
+                    // Agent-initiated cross-session messages (send_message) arrive
+                    // as chat/outbound_message on the target session; deliver them
+                    // like a reply, otherwise they silently vanish into `_ => {}`.
+                    "chat/outbound_message" => {
+                        let raw = event
+                            .payload
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let (text, attachments) = extract_attachments(raw);
+                        deliveries.push(BridgeDelivery::Reply {
+                            user_id: user_id.clone(),
+                            session_id,
+                            sequence,
+                            text,
+                            attachments,
+                            reply_context: ReplyContext::Latest,
+                        });
+                    }
+                    "chat/no_reply" => {
+                        let thread_id = event.payload.get("thread_id").and_then(|v| v.as_str());
+                        self.progress
+                            .lock()
+                            .await
+                            .finish_thread(&user_id, &session_id, thread_id);
+                        let thread_key = response_thread_key(&event.payload);
+                        let reply_context = ReplyContext::from_runtime_payload(&event.payload);
+                        let terminal = visible_text.resolve(
+                            thread_key.as_deref(),
+                            sequence,
+                            VisibleTextDisposition::DeliverOnNoReply,
+                        );
+                        visible_text_dirty = true;
+
+                        if terminal.disposition == VisibleTextDisposition::DeliverOnNoReply {
+                            if let Some(raw) = terminal.text.as_deref() {
+                                let (raw, level) = extract_progress_marker(raw);
+                                if let Some(level) = level {
+                                    self.set_progress_level(&user_id, level).await;
+                                }
+                                let (text, attachments) = extract_attachments(&raw);
+                                deliveries.push(BridgeDelivery::Reply {
+                                    user_id: user_id.clone(),
+                                    session_id,
+                                    sequence,
+                                    text,
+                                    attachments,
+                                    reply_context,
+                                });
+                            } else {
+                                deliveries.push(BridgeDelivery::NoReply {
+                                    user_id: user_id.clone(),
+                                    session_id,
+                                    sequence,
+                                    reply_context,
+                                });
+                            }
+                        } else {
+                            deliveries.push(BridgeDelivery::NoReply {
+                                user_id: user_id.clone(),
+                                session_id,
+                                sequence,
+                                reply_context,
+                            });
+                        }
+                    }
                     "chat/progress" => {
                         let text = event
                             .payload
@@ -686,6 +1215,19 @@ impl MorphzBridge {
                         }
                     }
                     "chat/runtime_error" => {
+                        let thread_id = event.payload.get("thread_id").and_then(|v| v.as_str());
+                        self.progress
+                            .lock()
+                            .await
+                            .finish_thread(&user_id, &session_id, thread_id);
+                        let thread_key = response_thread_key(&event.payload);
+                        visible_text.resolve(
+                            thread_key.as_deref(),
+                            sequence,
+                            VisibleTextDisposition::Discard,
+                        );
+                        visible_text_dirty = true;
+
                         let error = event
                             .payload
                             .get("error")
@@ -697,15 +1239,66 @@ impl MorphzBridge {
                             session_id,
                             sequence,
                             error,
+                            reply_context: ReplyContext::from_runtime_payload(&event.payload),
                         });
                     }
-                    // Tool traffic is dashboard detail: only the trace level asks
-                    // for it, and it bypasses the gate because it is neither a
-                    // thread announcement nor a terminal update.
-                    topic @ ("chat/assistant_call" | "chat/tool_output")
-                        if entry.progress_level == ProgressLevel::Trace =>
-                    {
-                        if let Some(text) = trace_line(topic, &event.payload) {
+                    // chat/assistant_call is emitted for every model response,
+                    // including pure text replies with an empty tool_calls list.
+                    // Stage every non-empty visible text by response Thread; tool
+                    // names do not participate in deciding whether that text is
+                    // terminal. The following chat/reply or chat/no_reply is the
+                    // Runtime-authoritative disposition.
+                    "chat/assistant_call" => {
+                        let thread_id = event
+                            .payload
+                            .get("thread_id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        if let Some(raw) = assistant_call_visible_text(&event.payload) {
+                            visible_text.stage(response_thread_key(&event.payload), sequence, raw);
+                            visible_text_dirty = true;
+                        }
+
+                        // A non-empty tool list still controls only the progress
+                        // announcement. It never classifies the visible text.
+                        if assistant_call_has_tools(&event.payload) {
+                            let announcement = {
+                                let mut gate = self.progress.lock().await;
+                                gate.announce_thread_start(
+                                    &user_id,
+                                    &session_id,
+                                    sequence,
+                                    thread_id.clone(),
+                                )
+                            };
+                            if let Some(ann) = announcement {
+                                deliveries.push(BridgeDelivery::Progress {
+                                    user_id: ann.user_id,
+                                    session_id: ann.session_id,
+                                    sequence: ann.sequence,
+                                    text: ann.text,
+                                    kind: ann.kind,
+                                    thread_id: ann.thread_id,
+                                    terminal: ann.terminal,
+                                });
+                            }
+                        }
+                        if entry.progress_level == ProgressLevel::Trace {
+                            if let Some(text) = trace_line("chat/assistant_call", &event.payload) {
+                                deliveries.push(BridgeDelivery::Progress {
+                                    user_id: user_id.clone(),
+                                    session_id,
+                                    sequence,
+                                    text,
+                                    kind: Some("trace".to_string()),
+                                    thread_id,
+                                    terminal: false,
+                                });
+                            }
+                        }
+                    }
+                    "chat/tool_output" if entry.progress_level == ProgressLevel::Trace => {
+                        if let Some(text) = trace_line("chat/tool_output", &event.payload) {
                             deliveries.push(BridgeDelivery::Progress {
                                 user_id: user_id.clone(),
                                 session_id,
@@ -725,20 +1318,30 @@ impl MorphzBridge {
                 }
             }
 
-            if last_polled > entry.polled {
-                polled_updates.push((user_id, entry.session_id, last_polled));
+            if last_polled > entry.polled || visible_text_dirty {
+                session_updates.push((user_id, entry.session_id, last_polled, visible_text));
             }
         }
 
-        if !polled_updates.is_empty() {
+        let mut persist_sessions = false;
+        if !session_updates.is_empty() {
             let mut state = self.sessions.lock().await;
-            for (user_id, session_id, polled) in polled_updates {
+            for (user_id, session_id, polled, visible_text) in session_updates {
                 // Do not apply an update from an old Session after a concurrent Session rebuild.
                 if let Some(current) = state.get_mut(&user_id) {
                     if current.session_id == session_id {
                         current.polled = current.polled.max(polled);
+                        if current.visible_text != visible_text {
+                            current.visible_text = visible_text;
+                            persist_sessions = true;
+                        }
                     }
                 }
+            }
+        }
+        if persist_sessions {
+            if let Err(e) = self.save_sessions().await {
+                error!("failed to persist polled session state: {}", e);
             }
         }
 
@@ -751,15 +1354,28 @@ impl MorphzBridge {
     /// send is never retried inside the running process: it is past the fetch
     /// watermark yet behind the durable `cursor`, and only a restart recovers it.
     /// Rewinding the watermark below the failed sequence makes the next poll fetch
-    /// it again. Events already acked are still skipped by the `cursor` check, so
-    /// the only replay cost is progress that was buffered after this sequence.
-    pub async fn retry_delivery(&self, user_id: &str, session_id: &str, sequence: i64) {
-        let mut state = self.sessions.lock().await;
-        if let Some(current) = state.get_mut(user_id) {
-            if current.session_id == session_id {
-                current.polled = rewound_polled(current.polled, sequence);
+    /// it again. If a caller explicitly retries a previously settled event, its
+    /// tombstone is removed and persisted before the next poll.
+    pub async fn retry_delivery(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        sequence: i64,
+    ) -> Result<()> {
+        let settlement_removed = {
+            let mut state = self.sessions.lock().await;
+            match state.get_mut(user_id) {
+                Some(current) if current.session_id == session_id => {
+                    current.polled = rewound_polled(current.polled, sequence);
+                    current.settled_deliveries.remove(&sequence).is_some()
+                }
+                _ => false,
             }
+        };
+        if settlement_removed {
+            self.save_sessions().await?;
         }
+        Ok(())
     }
 
     /// Switch and persist how much progress one user receives.
@@ -776,36 +1392,114 @@ impl MorphzBridge {
         };
         if changed {
             info!("progress level for {} is now {:?}", user_id, level);
-            self.save_sessions().await;
+            if let Err(e) = self.save_sessions().await {
+                error!("failed to persist progress level: {}", e);
+            }
         }
     }
 
-    /// Advance and persist the durable cursor after the channel confirms delivery.
-    /// Events not acked before a crash are replayed on the next process start.
-    pub async fn ack_delivered(&self, user_id: &str, session_id: &str, sequence: i64) {
+    async fn settle_delivery(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        sequence: i64,
+        settlement: DeliverySettlement,
+    ) -> Result<()> {
         let changed = {
             let mut state = self.sessions.lock().await;
             match state.get_mut(user_id) {
-                // Ignore acks from a rebuilt (stale) Session.
-                Some(current) if current.session_id == session_id && sequence > current.cursor => {
-                    current.cursor = sequence;
-                    true
+                // Ignore dispositions from a rebuilt (stale) Session.
+                Some(current) if current.session_id == session_id => {
+                    let visible_text_changed = current.visible_text.acknowledge(sequence);
+                    let settlement_changed = if let Some(existing) =
+                        current.settled_deliveries.get(&sequence)
+                    {
+                        if existing != &settlement {
+                            warn!(
+                                "delivery {} already settled as {:?}; keeping first disposition",
+                                sequence, existing
+                            );
+                        }
+                        false
+                    } else {
+                        current
+                            .settled_deliveries
+                            .insert(sequence, settlement);
+                        true
+                    };
+                    let next_cursor = cursor_after_delivery_settlement(
+                        current.cursor,
+                        sequence,
+                        &current.visible_text,
+                        &current.settled_deliveries,
+                    );
+                    let cursor_changed = next_cursor != current.cursor;
+                    current.cursor = next_cursor;
+                    let settlements_before_prune = current.settled_deliveries.len();
+                    prune_settled_deliveries(current);
+                    let settlements_pruned =
+                        current.settled_deliveries.len() != settlements_before_prune;
+                    cursor_changed
+                        || visible_text_changed
+                        || settlement_changed
+                        || settlements_pruned
                 }
                 _ => false,
             }
         };
         if changed {
-            self.save_sessions().await;
+            self.save_sessions().await?;
         }
+        Ok(())
+    }
+
+    /// Advance and atomically persist the durable cursor after the channel
+    /// confirms delivery. Events not settled before a crash are replayed.
+    ///
+    /// Returns `Err` when the settlement could not be persisted. The in-memory
+    /// state is still updated, so callers must retain any replay capability
+    /// (for example the per-turn reply ticket) instead of dropping it.
+    pub async fn ack_delivered(&self, user_id: &str, session_id: &str, sequence: i64) -> Result<()> {
+        self.settle_delivery(
+            user_id,
+            session_id,
+            sequence,
+            DeliverySettlement::Confirmed,
+        )
+        .await
+    }
+
+    /// Permanently suppress a delivery whose external send outcome is unsafe to
+    /// retry. The reason class is persisted with the same atomic state update as
+    /// its cursor/tombstone so restarts cannot turn quarantine into redelivery.
+    /// Returns `Err` when that persist fails; callers must keep replay capability.
+    pub async fn quarantine_delivery(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        sequence: i64,
+        reason_class: &str,
+    ) -> Result<()> {
+        self.settle_delivery(
+            user_id,
+            session_id,
+            sequence,
+            DeliverySettlement::Quarantined {
+                reason_class: reason_class.to_string(),
+            },
+        )
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        account_state_file, extract_attachments, extract_progress_marker, parse_progress_command,
-        restore_session_entry, rewound_polled, trace_line, ProgressEvent, ProgressGate,
-        ProgressLevel, SessionEntry, THREAD_ANNOUNCEMENT,
+        account_state_file, assistant_call_has_tools, assistant_call_visible_text,
+        cursor_after_delivery_settlement, extract_attachments, extract_progress_marker,
+        parse_progress_command, response_thread_key, restore_session_entry, rewound_polled,
+        trace_line, DeliverySettlement, ProgressEvent, ProgressGate, ProgressLevel, SessionEntry,
+        VisibleTextDisposition, VisibleTextState, THREAD_ANNOUNCEMENT, THREAD_ANNOUNCEMENT_BARE,
     };
 
     #[test]
@@ -850,6 +1544,8 @@ mod tests {
             cursor: 27972,
             polled: 0,
             progress_level: ProgressLevel::Notify,
+            visible_text: VisibleTextState::default(),
+            settled_deliveries: Default::default(),
         });
         assert_eq!(missing_polled.polled, 27972);
 
@@ -858,6 +1554,8 @@ mod tests {
             cursor: 100,
             polled: 200,
             progress_level: ProgressLevel::Notify,
+            visible_text: VisibleTextState::default(),
+            settled_deliveries: Default::default(),
         });
         assert_eq!(ahead_of_cursor.polled, 100);
         assert_eq!(ahead_of_cursor.cursor, 100);
@@ -870,6 +1568,8 @@ mod tests {
         assert_eq!(entry.cursor, 27972);
         assert_eq!(entry.polled, 0);
         assert_eq!(entry.progress_level, ProgressLevel::Notify);
+        assert_eq!(entry.visible_text, VisibleTextState::default());
+        assert!(entry.settled_deliveries.is_empty());
         let restored = restore_session_entry(entry);
         assert_eq!(restored.polled, 27972);
     }
@@ -921,6 +1621,55 @@ mod tests {
             .gate(progress("u", "t1", 4, "spawned again", false), level)
             .unwrap();
         assert_eq!(out.text, "⏳ 已启动后台任务：spawned again");
+    }
+
+    #[test]
+    fn finish_thread_resets_seen_for_subsequent_turns() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Notify;
+        let out = gate
+            .gate(progress("u", "t1", 1, "task 1", false), level)
+            .unwrap();
+        assert_eq!(out.text, "⏳ 已启动后台任务：task 1");
+        assert!(gate
+            .gate(progress("u", "t1", 2, "task 1 step 2", false), level)
+            .is_none());
+
+        // Without terminal progress event, turn completes via reply
+        gate.finish_thread("u", "s1", Some("t1"));
+
+        // Next turn can announce again
+        let out2 = gate
+            .gate(progress("u", "t1", 3, "task 2", false), level)
+            .unwrap();
+        assert_eq!(out2.text, "⏳ 已启动后台任务：task 2");
+    }
+
+    #[test]
+    fn finish_thread_does_not_reset_a_sibling_threads_gate() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Notify;
+        let first = gate
+            .gate(progress("u", "t1", 1, "task 1", false), level)
+            .unwrap();
+        assert_eq!(first.text, "⏳ 已启动后台任务：task 1");
+        let other = gate
+            .gate(progress("u", "t2", 2, "task 2", false), level)
+            .unwrap();
+        assert_eq!(other.text, "⏳ 已启动后台任务：task 2");
+        assert!(gate
+            .gate(progress("u", "t1", 3, "task 1 step 2", false), level)
+            .is_none());
+
+        // Completing t2 must not re-open t1 as a first announcement.
+        gate.finish_thread("u", "s1", Some("t2"));
+        assert!(gate
+            .gate(progress("u", "t1", 4, "task 1 still going", false), level)
+            .is_none());
+        let again = gate
+            .gate(progress("u", "t2", 5, "task 2 again", false), level)
+            .unwrap();
+        assert_eq!(again.text, "⏳ 已启动后台任务：task 2 again");
     }
 
     #[test]
@@ -1010,5 +1759,299 @@ mod tests {
         assert!(gate
             .gate(progress("u", "t1", 2, "step a", false), level)
             .is_some());
+    }
+
+    #[test]
+    fn assistant_call_emits_bare_announcement_when_no_progress_preceded() {
+        let mut gate = ProgressGate::default();
+        let out = gate
+            .announce_thread_start("u", "s1", 1, Some("t1".into()))
+            .unwrap();
+        assert_eq!(out.text, THREAD_ANNOUNCEMENT_BARE);
+        assert!(!out.terminal);
+        // A second assistant_call on the same thread stays quiet.
+        assert!(gate
+            .announce_thread_start("u", "s1", 2, Some("t1".into()))
+            .is_none());
+        // Subsequent progress is not re-announced (already seen).
+        let level = ProgressLevel::Notify;
+        assert!(gate
+            .gate(progress("u", "t1", 3, "still working", false), level)
+            .is_none());
+    }
+
+    #[test]
+    fn progress_first_then_assistant_call_does_not_double_announce() {
+        let mut gate = ProgressGate::default();
+        let level = ProgressLevel::Notify;
+        let first = gate
+            .gate(progress("u", "t1", 1, "looking into it", false), level)
+            .unwrap();
+        assert_eq!(first.text, "⏳ 已启动后台任务：looking into it");
+        assert!(gate
+            .announce_thread_start("u", "s1", 2, Some("t1".into()))
+            .is_none());
+    }
+
+    #[test]
+    fn finish_thread_allows_assistant_call_to_announce_again() {
+        let mut gate = ProgressGate::default();
+        let out = gate
+            .announce_thread_start("u", "s1", 1, Some("t1".into()))
+            .unwrap();
+        assert_eq!(out.text, THREAD_ANNOUNCEMENT_BARE);
+        gate.finish_thread("u", "s1", Some("t1"));
+        let out2 = gate
+            .announce_thread_start("u", "s1", 2, Some("t1".into()))
+            .unwrap();
+        assert_eq!(out2.text, THREAD_ANNOUNCEMENT_BARE);
+    }
+
+    #[test]
+    fn assistant_call_has_tools_ignores_empty_and_terminal_replies() {
+        assert!(!assistant_call_has_tools(&serde_json::json!({
+            "tool_calls": [],
+            "text": "hello",
+            "terminal_outcome": true
+        })));
+        assert!(!assistant_call_has_tools(&serde_json::json!({
+            "text": "no tools field"
+        })));
+        assert!(assistant_call_has_tools(&serde_json::json!({
+            "tool_calls": [{"function": {"name": "exec"}}]
+        })));
+        assert!(assistant_call_has_tools(&serde_json::json!({
+            "continuation_tool_calls": [{"function": {"name": "read"}}]
+        })));
+    }
+
+    #[test]
+    fn visible_text_extraction_is_tool_agnostic() {
+        for tool in [
+            "objective_update",
+            "context_tx",
+            "schedule_tx",
+            "future_internal_tool",
+        ] {
+            let payload = serde_json::json!({
+                "thread_id": "t1",
+                "text": format!("visible via {tool}"),
+                "tool_calls": [{"function": {"name": tool, "arguments": "{}"}}]
+            });
+            assert_eq!(
+                assistant_call_visible_text(&payload),
+                Some(format!("visible via {tool}")).as_deref()
+            );
+            assert_eq!(response_thread_key(&payload).as_deref(), Some("thread:t1"));
+        }
+
+        assert_eq!(
+            assistant_call_visible_text(&serde_json::json!({"text": "  "})),
+            None
+        );
+    }
+
+    #[test]
+    fn no_reply_promotes_the_latest_staged_text_without_inspecting_tools() {
+        let mut state = VisibleTextState::default();
+        state.stage(Some("thread:t1".into()), 10, "first instruction");
+        state.stage(Some("thread:t1".into()), 12, "final instruction");
+
+        let terminal = state.resolve(
+            Some("thread:t1"),
+            20,
+            VisibleTextDisposition::DeliverOnNoReply,
+        );
+        assert_eq!(terminal.text.as_deref(), Some("final instruction"));
+        assert_eq!(terminal.assistant_sequence, Some(12));
+        assert_eq!(
+            terminal.disposition,
+            VisibleTextDisposition::DeliverOnNoReply
+        );
+        assert!(state.pending_by_thread.is_empty());
+    }
+
+    #[test]
+    fn reply_suppresses_the_staged_duplicate_and_threads_remain_isolated() {
+        let mut state = VisibleTextState::default();
+        state.stage(Some("thread:t1".into()), 10, "duplicate of reply");
+        state.stage(Some("thread:t2".into()), 11, "other thread");
+
+        let terminal = state.resolve(
+            Some("thread:t1"),
+            20,
+            VisibleTextDisposition::SuppressForReply,
+        );
+        assert_eq!(terminal.text.as_deref(), Some("duplicate of reply"));
+        assert_eq!(
+            terminal.disposition,
+            VisibleTextDisposition::SuppressForReply
+        );
+        assert!(!state.pending_by_thread.contains_key("thread:t1"));
+        assert_eq!(
+            state
+                .pending_by_thread
+                .get("thread:t2")
+                .map(|pending| pending.text.as_str()),
+            Some("other thread")
+        );
+    }
+
+    #[test]
+    fn terminal_resolution_survives_replay_until_exact_ack() {
+        let mut state = VisibleTextState::default();
+        state.stage(Some("thread:t1".into()), 10, "deliver me");
+        let first = state.resolve(
+            Some("thread:t1"),
+            20,
+            VisibleTextDisposition::DeliverOnNoReply,
+        );
+
+        // A restart replays the source assistant_call before the terminal event.
+        state.stage(Some("thread:t1".into()), 10, "deliver me");
+        let replay = state.resolve(
+            Some("thread:t1"),
+            20,
+            VisibleTextDisposition::SuppressForReply,
+        );
+        assert_eq!(replay, first);
+        assert!(state.pending_by_thread.is_empty());
+        assert!(!state.acknowledge(19));
+        assert!(state.terminal_by_sequence.contains_key(&20));
+        assert!(state.acknowledge(20));
+        assert!(!state.terminal_by_sequence.contains_key(&20));
+    }
+
+    #[test]
+    fn later_settlement_cannot_skip_an_earlier_unacknowledged_terminal() {
+        let mut state = VisibleTextState::default();
+        state.stage(Some("thread:t1".into()), 10, "deliver me");
+        state.resolve(
+            Some("thread:t1"),
+            20,
+            VisibleTextDisposition::DeliverOnNoReply,
+        );
+        let settlements = std::collections::BTreeMap::from([(
+            30,
+            DeliverySettlement::Confirmed,
+        )]);
+
+        assert_eq!(
+            cursor_after_delivery_settlement(12, 30, &state, &settlements),
+            19
+        );
+        assert!(state.acknowledge(20));
+        assert_eq!(
+            cursor_after_delivery_settlement(19, 30, &state, &settlements),
+            30
+        );
+    }
+
+    fn test_bridge(sessions_file: std::path::PathBuf) -> super::MorphzBridge {
+        super::MorphzBridge {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            token: "test-token".to_string(),
+            channel: "wechat".to_string(),
+            sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            sessions_file,
+            save_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            progress: std::sync::Arc::new(tokio::sync::Mutex::new(ProgressGate::default())),
+        }
+    }
+
+    fn test_session_entry() -> SessionEntry {
+        SessionEntry {
+            session_id: "s1".into(),
+            cursor: 0,
+            polled: 0,
+            progress_level: ProgressLevel::default(),
+            visible_text: VisibleTextState::default(),
+            settled_deliveries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_persist_failure_is_reported_and_kept_in_memory() {
+        let dir = std::env::temp_dir().join(format!(
+            "morphz-bridge-persist-fail-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A regular file where the state directory is expected makes every
+        // save fail without touching real account state files.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bridge = test_bridge(blocker.join("sessions.json"));
+        bridge
+            .sessions
+            .lock()
+            .await
+            .insert("user-a".to_string(), test_session_entry());
+
+        let err = bridge
+            .ack_delivered("user-a", "s1", 10)
+            .await
+            .expect_err("save failure must be reported to the caller");
+        assert!(
+            err.to_string().contains("session state directory")
+                || err.to_string().contains("persist"),
+            "unexpected error: {err}"
+        );
+
+        // The in-memory settlement is retained, so a later successful save
+        // still records the disposition instead of losing it.
+        let state = bridge.sessions.lock().await;
+        assert!(state["user-a"].settled_deliveries.contains_key(&10));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settlement_persist_success_writes_state_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "morphz-bridge-persist-ok-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let sessions_file = dir.join("sessions.json");
+        let bridge = test_bridge(sessions_file.clone());
+        bridge
+            .sessions
+            .lock()
+            .await
+            .insert("user-a".to_string(), test_session_entry());
+
+        bridge.ack_delivered("user-a", "s1", 10).await.unwrap();
+        let data = std::fs::read_to_string(&sessions_file).unwrap();
+        let map: std::collections::HashMap<String, SessionEntry> =
+            serde_json::from_str(&data).unwrap();
+        assert_eq!(
+            map["user-a"].settled_deliveries.get(&10),
+            Some(&DeliverySettlement::Confirmed)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_thread_key_has_stable_fallbacks() {
+        assert_eq!(
+            response_thread_key(&serde_json::json!({
+                "thread_id": "t1",
+                "root_turn_id": "r1"
+            }))
+            .as_deref(),
+            Some("thread:t1")
+        );
+        assert_eq!(
+            response_thread_key(&serde_json::json!({"root_turn_id": "r1"})).as_deref(),
+            Some("root:r1")
+        );
+        assert_eq!(
+            response_thread_key(&serde_json::json!({"attempt_id": "a1"})).as_deref(),
+            Some("attempt:a1")
+        );
+        assert_eq!(response_thread_key(&serde_json::json!({})), None);
     }
 }

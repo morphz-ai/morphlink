@@ -34,7 +34,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{info, warn};
 
-use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, SubmitReceipt};
+use crate::morphz_bridge::{BridgeDelivery, MessageAttachment, ReplyContext, SubmitReceipt};
 
 /// How the bridge answers agent-initiated `session/request_permission`
 /// requests. `Allow` is the default: the user deliberately pointed this
@@ -922,6 +922,7 @@ impl AcpBridge {
                         session_id: sid.clone(),
                         sequence: seq,
                         error: e.to_string(),
+                        reply_context: ReplyContext::Latest,
                     });
                 }
             }
@@ -1004,6 +1005,7 @@ impl AcpBridge {
                             sequence,
                             text,
                             attachments: Vec::new(),
+                            reply_context: ReplyContext::Latest,
                         })
                     } else {
                         Some(BridgeDelivery::Progress {
@@ -1049,9 +1051,9 @@ impl AcpBridge {
     /// delivered approval presentation flips `presented`, which is what
     /// unlocks decisions — anything the user sent before seeing the
     /// operation was necessarily blind and never counts.
-    pub async fn ack_delivered(&self, user_id: &str, _session_id: &str, sequence: i64) {
+    pub async fn ack_delivered(&self, user_id: &str, _session_id: &str, sequence: i64) -> Result<()> {
         if self.permissions != PermissionPolicy::Ask {
-            return;
+            return Ok(());
         }
         let mut mgr = self.approvals.lock().await;
         if let Some(head) = mgr.head_mut(user_id) {
@@ -1059,13 +1061,29 @@ impl AcpBridge {
                 head.presented = true;
             }
         }
+        Ok(())
+    }
+
+    /// Same contract as `MorphzBridge::quarantine_delivery`. ACP has no durable
+    /// delivery ledger, so quarantining records the permanent loss without
+    /// incorrectly marking an approval presentation as delivered.
+    pub async fn quarantine_delivery(
+        &self,
+        user_id: &str,
+        _session_id: &str,
+        sequence: i64,
+        reason_class: &str,
+    ) -> Result<()> {
+        warn!("ACP delivery for {user_id} seq {sequence} was quarantined ({reason_class}) and cannot be replayed (no ledger)");
+        Ok(())
     }
 
     /// Same contract as `MorphzBridge::retry_delivery`. There is no ledger to
     /// re-fetch from: a drained delivery the channel failed to send cannot be
     /// requeued, so the loss is logged loudly instead of silently dropped.
-    pub async fn retry_delivery(&self, user_id: &str, _session_id: &str, sequence: i64) {
+    pub async fn retry_delivery(&self, user_id: &str, _session_id: &str, sequence: i64) -> Result<()> {
         warn!("ACP delivery for {user_id} seq {sequence} failed to send and cannot be requeued (no ledger); the user missed one message this run");
+        Ok(())
     }
 }
 

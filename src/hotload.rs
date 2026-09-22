@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 /// How often credential directories are re-scanned.
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
@@ -76,6 +77,14 @@ fn reconcile(
     actions
 }
 
+/// Abort an account generation and wait until its future has actually dropped.
+/// Starting the replacement before this point can briefly run two consumers for
+/// one account, allowing the stale generation to poll or ack deliveries.
+async fn abort_and_wait(handle: JoinHandle<()>) {
+    handle.abort();
+    let _ = handle.await;
+}
+
 /// Watch one channel's credential directory forever, keeping exactly one
 /// running task per account identity.
 ///
@@ -133,13 +142,13 @@ pub async fn watch_accounts<L, IdF, IdFut, RF, RFut>(
             match action {
                 Action::Stop => {
                     if let Some((_, _, handle)) = running.remove(&id) {
-                        handle.abort();
+                        abort_and_wait(handle).await;
                         println!("[{channel}] credentials for {id} removed; stopped");
                     }
                 }
                 Action::Start | Action::Restart => {
                     if let Some((_, _, handle)) = running.remove(&id) {
-                        handle.abort();
+                        abort_and_wait(handle).await;
                         println!("[{channel}] account {id} re-login detected; restarting");
                     } else {
                         println!("[{channel}] detected account {id}; starting");
@@ -160,6 +169,33 @@ mod tests {
 
     fn fp(len: u64) -> Fingerprint {
         Fingerprint { len, hash: 0 }
+    }
+
+    #[tokio::test]
+    async fn abort_waits_until_the_old_generation_is_dropped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::oneshot;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_in_task = dropped.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _guard = DropFlag(dropped_in_task);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+
+        abort_and_wait(handle).await;
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[test]
