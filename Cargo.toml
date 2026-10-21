@@ -3,6 +3,9 @@ name = "morphlink"
 version = "0.1.0"
 edition = "2021"
 description = "MorphLink - multi-channel bridge from messaging apps to Morphz"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/morphz-ai/morphlink"
 
 [[bin]]
 name = "morphlink"
