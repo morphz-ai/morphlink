@@ -21,6 +21,32 @@ use wechatbot::{BotOptions, Credentials, IncomingMessage, WeChatBot, WeChatBotEr
 use crate::backend::Backend;
 use crate::morphz_bridge::{self, BridgeDelivery, MessageAttachment, ReplyContext};
 
+/// Carry quote context separately from the author's new text and attachments.
+/// Never submit the raw wire message: media descriptors can contain keys.
+fn wechat_quote_attachment(msg: &IncomingMessage) -> Option<MessageAttachment> {
+    let quote = msg.quoted.as_ref()?;
+    let voice = msg.raw.item_list.iter().rev().find(|item| item.ref_msg.is_some())
+        .and_then(|item| item.ref_msg.as_ref())
+        .and_then(|reference| reference.message_item.as_deref())
+        .and_then(|item| item.voice_item.as_ref());
+    let clip = |s: &str| s.chars().take(2048).collect::<String>();
+    let content = json!({
+        "kind": "wechat_quote_preview",
+        "message_id": quote.message_id.as_deref().map(clip),
+        "title": quote.title.as_deref().map(clip),
+        "text": quote.text.as_deref().map(clip),
+        "voice": voice.map(|v| json!({
+            "preview_text": v.text.as_deref().map(clip),
+            "duration_ms": v.playtime,
+        })),
+    });
+    Some(MessageAttachment {
+        name: "wechat-quote-preview.txt".into(),
+        media_type: "text/plain".into(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(content.to_string()),
+    })
+}
+
 /// WeChat typing is enabled by default. Set `MORPHLINK_WECHAT_TYPING=0`
 /// (or false/off/no) for a reversible single-variable delivery test.
 fn wechat_typing_enabled() -> bool {
@@ -350,6 +376,11 @@ pub async fn run_account(
                 }
             }
 
+            if attachments.len() < 8 {
+                if let Some(quote) = wechat_quote_attachment(&msg) {
+                    attachments.push(quote);
+                }
+            }
             let attachment_count = attachments.len();
             let binding_guard = binding_barrier_for_submit.enter().await;
             match bridge
@@ -1640,6 +1671,58 @@ mod tests {
             authorization,
             body,
         }
+    }
+
+    #[tokio::test]
+    async fn legal_voice_quote_is_forwarded_without_changing_reply_text() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use serde_json::{json, Value};
+        use wechatbot::IncomingMessage;
+
+        let wire = serde_json::from_value(json!({
+            "from_user_id": "fixture-user", "to_user_id": "fixture-bot",
+            "client_id": "reply-one", "create_time_ms": 1, "message_type": 1,
+            "message_state": 2, "context_token": "fixture-context",
+            "item_list": [{"type": 1, "text_item": {"text": "new reply"}, "ref_msg": {
+                "title": "voice", "svr_id": "9007199254740993",
+                "message_item": {"type": 3, "voice_item": {"text": "preview", "playtime": 1200}}
+            }}]
+        })).unwrap();
+        let msg = IncomingMessage::from_wire(&wire).unwrap();
+        let attachment = super::wechat_quote_attachment(&msg).expect("quote attachment");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge = crate::morphz_bridge::MorphzBridge::test_session(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            std::env::temp_dir().join(format!("morphlink-quote-test-{}.json", uuid::Uuid::new_v4())),
+            &msg.user_id,
+            "fixture-session",
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let body = r#"{"event_id":"fixture-event"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+        let receipt = bridge.submit_message(&msg.user_id, &msg.text, vec![attachment]).await.unwrap();
+        assert_eq!(receipt.event_id.as_deref(), Some("fixture-event"));
+        let request = server.await.unwrap();
+        assert_eq!(request.path, "/api/sessions/fixture-session/messages");
+        assert_eq!(request.body["text"], "new reply");
+        let attachments = request.body["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["media_type"], "text/plain");
+        let bytes = STANDARD.decode(attachments[0]["data_base64"].as_str().unwrap()).unwrap();
+        let preview: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(preview, json!({
+            "kind": "wechat_quote_preview", "message_id": "9007199254740993",
+            "title": "voice", "text": preview["text"],
+            "voice": {"preview_text": "preview", "duration_ms": 1200}
+        }));
     }
 
     async fn serve_typing_requests(listener: TcpListener) -> Vec<CapturedHttpRequest> {

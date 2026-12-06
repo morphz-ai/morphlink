@@ -2536,9 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "wechatbot"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e65c5449be0a1a049164bf8f056cd87e9e505eb2d1d83230de1f215fcaba8b58"
+version = "0.6.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
